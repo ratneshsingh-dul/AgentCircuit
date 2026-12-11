@@ -1,0 +1,37 @@
+name: AgentCircuit CI
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  go:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: agentcircuit_admin
+          POSTGRES_PASSWORD: ci-admin-password
+          POSTGRES_DB: agentcircuit
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U agentcircuit_admin -d agentcircuit"
+          --health-interval 2s --health-timeout 3s --health-retries 20
+    env:
+      TEST_ADMIN_DATABASE_URL: postgres://agentcircuit_admin:ci-admin-password@127.0.0.1:5432/agentcircuit?sslmode=disable
+      TEST_DATABASE_URL: postgres://agentcircuit_app:ci-service-password@127.0.0.1:5432/agentcircuit?sslmode=disable
+      POSTGRES_APP_PASSWORD: ci-service-password
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Provision the restricted runtime role
+        run: |
+          docker exec -i -e POSTGRES_APP_PASSWORD "${{ job.services.postgres.id }}" \
+            psql -U agentcircuit_admin -d agentcircuit < deploy/postgres/init.sql
+      - run: go vet ./...
+      - run: go test -race ./...
