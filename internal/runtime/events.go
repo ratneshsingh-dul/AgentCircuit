@@ -179,6 +179,18 @@ func (s *State) Apply(event Event) error {
 		s.Pending = nil
 	case TaintSet:
 		s.Tainted = true
+	case ToolProposed:
+		if s.Workflow != LocalInvoiceWorkflow || s.NextStep != 1 || event.Step != 1 || s.Pending != nil || s.Status != "READY" {
+			return errors.New("unexpected local invoice tool proposal")
+		}
+		var call Proposal
+		if err := json.Unmarshal(event.Payload, &call); err != nil {
+			return err
+		}
+		if call.ID != "local-invoice-read" || call.Tool != "sql_query" || call.Argument != invoiceRead {
+			return errors.New("invalid local invoice tool proposal")
+		}
+		s.Pending = &call
 	case PolicyDecided:
 		if s.Pending == nil || s.NextStep != event.Step {
 			return errors.New("decision without a matching proposal")
@@ -186,6 +198,18 @@ func (s *State) Apply(event Event) error {
 	case ModelCompleted, ToolCompleted:
 		if s.NextStep != event.Step || (s.Status != "READY" && s.Status != "RUNNING") {
 			return errors.New("action outside runnable boundary")
+		}
+		if event.Kind == ModelCompleted && s.Workflow == LocalInvoiceWorkflow {
+			var completion LocalCompletion
+			if err := json.Unmarshal(event.Payload, &completion); err != nil {
+				return err
+			}
+			if !validLocalCompletion(*s, completion) {
+				return errors.New("invalid local completion")
+			}
+			s.Result = completion.Summary
+			s.NextStep++
+			return nil
 		}
 		var p FixtureAction
 		if err := json.Unmarshal(event.Payload, &p); err != nil {

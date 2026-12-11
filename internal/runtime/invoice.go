@@ -67,6 +67,10 @@ func NextInvoice(s State) ([]Transition, error) {
 		return []Transition{{ModelCompleted, FixtureAction{Call: &proposal, UsageMicros: FixtureModelCharge}}}, nil
 	}
 
+	return invoiceToolTransitions(s)
+}
+
+func invoiceToolTransitions(s State) ([]Transition, error) {
 	call := *s.Pending
 	digest, err := Digest(call)
 	if err != nil {
@@ -125,7 +129,23 @@ func FixtureTracePayload(event Event) (json.RawMessage, error) {
 		payload = &terminalPayload{}
 	case TaintSet:
 		return json.RawMessage(`{"tainted":true}`), nil
+	case ToolProposed:
+		var call Proposal
+		if err := json.Unmarshal(event.Payload, &call); err != nil {
+			return nil, err
+		}
+		return json.Marshal(map[string]string{"tool": call.Tool, "tool_call_id": call.ID})
 	case ModelCompleted:
+		var local LocalCompletion
+		if err := json.Unmarshal(event.Payload, &local); err != nil {
+			return nil, err
+		}
+		if local.Model != "" {
+			return json.Marshal(struct {
+				Model string      `json:"model"`
+				Usage *TokenUsage `json:"usage,omitempty"`
+			}{local.Model, local.Usage})
+		}
 		var action FixtureAction
 		if err := json.Unmarshal(event.Payload, &action); err != nil {
 			return nil, err
