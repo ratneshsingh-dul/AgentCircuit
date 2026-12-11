@@ -100,7 +100,10 @@ func (p *Local) Complete(ctx context.Context, req Request) (Result, error) {
 			return Result{}, errors.New("unsupported local model message role")
 		}
 	}
-	body, err := json.Marshal(req)
+	body, err := json.Marshal(struct {
+		Request
+		Temperature float64 `json:"temperature"`
+	}{Request: req})
 	if err != nil {
 		return Result{}, err
 	}

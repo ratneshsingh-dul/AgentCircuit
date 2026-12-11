@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ratneshsingh-dul/AgentCircuit/internal/runtime"
 	"github.com/ratneshsingh-dul/AgentCircuit/internal/store"
 )
 
@@ -34,19 +35,20 @@ type sessionStore interface {
 	Create(context.Context, string, string, string, store.CreateSession) (store.Session, error)
 	Trace(context.Context, string, string, int64, int) (store.Trace, error)
 	ReplayRecorded(context.Context, string, string) (store.RecordedReplay, error)
-	EnqueueFixture(context.Context, string, string) (store.Session, error)
+	EnqueueInvoice(context.Context, string, string, bool) (store.Session, error)
 	ForkFixture(context.Context, string, string, int, string) (store.Session, error)
 }
 
 type API struct {
-	store      sessionStore
-	principals []Principal
-	policyHash string
-	logger     *slog.Logger
+	store        sessionStore
+	principals   []Principal
+	policyHash   string
+	localEnabled bool
+	logger       *slog.Logger
 }
 
-func New(st sessionStore, principals []Principal, policyHash string, logger *slog.Logger) http.Handler {
-	a := &API{store: st, principals: principals, policyHash: policyHash, logger: logger}
+func New(st sessionStore, principals []Principal, policyHash string, localEnabled bool, logger *slog.Logger) http.Handler {
+	a := &API{store: st, principals: principals, policyHash: policyHash, localEnabled: localEnabled, logger: logger}
 	router := http.NewServeMux()
 	router.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
@@ -108,8 +110,14 @@ func (a *API) create(w http.ResponseWriter, r *http.Request, tenant string) {
 	if !decode(w, r, &req) {
 		return
 	}
-	if (req.Mode != "MANAGED" && req.Mode != "GUARD_ONLY") || req.Workflow != "invoice-v1" || req.BudgetMicros < 0 {
+	if (req.Mode != "MANAGED" && req.Mode != "GUARD_ONLY") || req.BudgetMicros < 0 ||
+		(req.Workflow != runtime.InvoiceWorkflow && req.Workflow != runtime.LocalInvoiceWorkflow) ||
+		(req.Workflow == runtime.LocalInvoiceWorkflow && req.Mode != "MANAGED") {
 		writeError(w, http.StatusBadRequest, "INVALID_SESSION")
+		return
+	}
+	if req.Workflow == runtime.LocalInvoiceWorkflow && !a.localEnabled {
+		a.storeError(w, store.ErrLocalProviderDisabled)
 		return
 	}
 	result, err := a.store.Create(r.Context(), tenant, keys[0], a.policyHash, req)
@@ -158,7 +166,7 @@ func (a *API) run(w http.ResponseWriter, r *http.Request, tenant string) {
 		writeError(w, http.StatusBadRequest, "INVALID_SESSION_ID")
 		return
 	}
-	s, err := a.store.EnqueueFixture(r.Context(), tenant, id)
+	s, err := a.store.EnqueueInvoice(r.Context(), tenant, id, a.localEnabled)
 	if err != nil {
 		a.storeError(w, err)
 		return
@@ -228,6 +236,8 @@ func (a *API) storeError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusNotFound, "SESSION_NOT_FOUND")
 	case errors.Is(err, store.ErrConflict):
 		writeError(w, http.StatusConflict, "IDEMPOTENCY_MISMATCH")
+	case errors.Is(err, store.ErrLocalProviderDisabled):
+		writeError(w, http.StatusServiceUnavailable, "LOCAL_PROVIDER_DISABLED")
 	case errors.Is(err, store.ErrInvalidFork), errors.Is(err, store.ErrUnsupportedRun):
 		writeError(w, http.StatusConflict, "FIXTURE_ACTION_UNAVAILABLE")
 	case errors.Is(err, store.ErrReplayUnavailable):

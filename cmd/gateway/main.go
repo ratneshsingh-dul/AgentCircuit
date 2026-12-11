@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 	"time"
 
@@ -72,6 +73,13 @@ func run(ctx context.Context, logger *slog.Logger, args []string) error {
 	if err != nil {
 		return err
 	}
+	local, err := loadLocalProvider()
+	if err != nil {
+		return err
+	}
+	if local != nil {
+		defer local.client.Close()
+	}
 	policyHash, err := runtime.Digest("invoice-fixture-policy-v1")
 	if err != nil {
 		return err
@@ -80,18 +88,31 @@ func run(ctx context.Context, logger *slog.Logger, args []string) error {
 	if addr == "" {
 		addr = "127.0.0.1:8080"
 	}
-	server := &http.Server{Addr: addr, Handler: api.New(st, principals, policyHash, logger),
+	server := &http.Server{Addr: addr, Handler: api.New(st, principals, policyHash, local != nil, logger),
 		ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second,
 		WriteTimeout: 15 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 16 * 1024}
 	workerCtx, stopWorker := context.WithCancel(ctx)
-	workerDone := make(chan struct{})
+	var workers sync.WaitGroup
+	workers.Add(1)
 	go func() {
-		defer close(workerDone)
-		runFixtureWorker(workerCtx, logger, st, principals)
+		defer workers.Done()
+		runInvoiceWorker(workerCtx, logger, principals, 5*time.Second, func(ctx context.Context, tenant string) error {
+			_, err := st.TickFixture(ctx, tenant)
+			return err
+		})
 	}()
+	if local != nil {
+		workers.Add(1)
+		go func() {
+			defer workers.Done()
+			runInvoiceWorker(workerCtx, logger, principals, 40*time.Second, func(ctx context.Context, tenant string) error {
+				return st.TickLocalInvoice(ctx, tenant, local.summarize)
+			})
+		}()
+	}
 	defer func() {
 		stopWorker()
-		<-workerDone
+		workers.Wait()
 	}()
 	errs := make(chan error, 1)
 	go func() { errs <- server.ListenAndServe() }()
@@ -125,7 +146,7 @@ func readPrincipals(raw string) ([]api.Principal, error) {
 	return principals, nil
 }
 
-func runFixtureWorker(ctx context.Context, logger *slog.Logger, st *store.Store, principals []api.Principal) {
+func runInvoiceWorker(ctx context.Context, logger *slog.Logger, principals []api.Principal, timeout time.Duration, advance func(context.Context, string) error) {
 	tenants := make(map[string]struct{}, len(principals))
 	for _, principal := range principals {
 		tenants[principal.TenantID] = struct{}{}
@@ -138,11 +159,11 @@ func runFixtureWorker(ctx context.Context, logger *slog.Logger, st *store.Store,
 			return
 		case <-ticker.C:
 			for tenant := range tenants {
-				tick, cancel := context.WithTimeout(ctx, 5*time.Second)
-				_, err := st.TickFixture(tick, tenant)
+				tick, cancel := context.WithTimeout(ctx, timeout)
+				err := advance(tick, tenant)
 				cancel()
 				if err != nil && ctx.Err() == nil {
-					logger.Error("invoice fixture transition failed")
+					logger.Error("invoice workflow transition failed")
 				}
 			}
 		}

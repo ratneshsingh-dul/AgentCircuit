@@ -8,21 +8,60 @@ import (
 	"strings"
 
 	"github.com/ratneshsingh-dul/AgentCircuit/internal/provider"
+	"github.com/ratneshsingh-dul/AgentCircuit/internal/runtime"
 )
 
-func checkLocalProvider(ctx context.Context, logger *slog.Logger) error {
-	model := os.Getenv("LOCAL_PROVIDER_MODEL")
-	if strings.TrimSpace(model) == "" {
-		return errors.New("LOCAL_PROVIDER_MODEL is required")
+type localProvider struct {
+	client *provider.Local
+	model  string
+}
+
+func loadLocalProvider() (*localProvider, error) {
+	model := strings.TrimSpace(os.Getenv("LOCAL_PROVIDER_MODEL"))
+	address := os.Getenv("LOCAL_PROVIDER_URL")
+	if model == "" && address == "" {
+		return nil, nil
 	}
-	local, err := provider.NewLocal(os.Getenv("LOCAL_PROVIDER_URL"))
+	if model == "" || len(model) > 256 || address == "" {
+		return nil, errors.New("LOCAL_PROVIDER_MODEL and LOCAL_PROVIDER_URL must both be set")
+	}
+	client, err := provider.NewLocal(address)
+	if err != nil {
+		return nil, err
+	}
+	return &localProvider{client: client, model: model}, nil
+}
+
+func (p *localProvider) summarize(ctx context.Context, input string) (runtime.LocalCompletion, error) {
+	result, err := p.client.Complete(ctx, provider.Request{
+		Model: p.model,
+		Messages: []provider.Message{
+			{Role: "system", Content: "Extract the invoice total. Return only the currency code and amount separated by a space, for example USD 87. Copy the amount exactly; use no markdown, punctuation, or explanation."},
+			{Role: "user", Content: input},
+		},
+		MaxTokens: 32,
+	})
+	if err != nil {
+		return runtime.LocalCompletion{}, err
+	}
+	if result.FinishReason != "stop" {
+		return runtime.LocalCompletion{}, errors.New("local invoice completion was truncated")
+	}
+	return runtime.LocalCompletion{Model: p.model, Summary: result.Content, Usage: (*runtime.TokenUsage)(result.Usage)}, nil
+}
+
+func checkLocalProvider(ctx context.Context, logger *slog.Logger) error {
+	local, err := loadLocalProvider()
 	if err != nil {
 		return err
 	}
-	defer local.Close()
+	if local == nil {
+		return errors.New("LOCAL_PROVIDER_MODEL and LOCAL_PROVIDER_URL are required")
+	}
+	defer local.client.Close()
 
-	result, err := local.Complete(ctx, provider.Request{
-		Model: model,
+	result, err := local.client.Complete(ctx, provider.Request{
+		Model: local.model,
 		Messages: []provider.Message{
 			{Role: "user", Content: "Reply with the word ready."},
 		},
