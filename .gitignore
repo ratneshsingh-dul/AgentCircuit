@@ -1,0 +1,5 @@
+.env
+*.exe
+coverage.out
+artifacts/
+node_modules/
