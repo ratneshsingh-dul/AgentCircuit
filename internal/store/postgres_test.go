@@ -1,0 +1,196 @@
+package store
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"os"
+	"sync"
+	"testing"
+	"time"
+)
+
+func TestPostgresSessions(t *testing.T) {
+	adminDSN := os.Getenv("TEST_ADMIN_DATABASE_URL")
+	serviceDSN := os.Getenv("TEST_DATABASE_URL")
+	if adminDSN == "" || serviceDSN == "" {
+		t.Skip("set both test DSNs for the PostgreSQL integration test")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+	admin, err := Open(ctx, adminDSN)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer admin.Close()
+	service, err := Open(ctx, serviceDSN)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer service.Close()
+
+	for range 2 {
+		if err := admin.Migrate(ctx, "agentcircuit_app"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := service.Ready(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := admin.Ready(ctx); err == nil {
+		t.Fatal("gateway accepted an admin database role")
+	}
+	newTenant := func() string {
+		t.Helper()
+		var id string
+		if err := admin.pool.QueryRow(ctx, "SELECT gen_random_uuid()::text").Scan(&id); err != nil {
+			t.Fatal(err)
+		}
+		if err := admin.SeedTenant(ctx, id); err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	tenantA, tenantB := newTenant(), newTenant()
+	request := CreateSession{Mode: "MANAGED", Workflow: "invoice-v1", BudgetMicros: 500}
+	const key = "concurrent-create"
+	type outcome struct {
+		Session
+		err error
+	}
+	results := make(chan outcome, 10)
+	var wg sync.WaitGroup
+	for range cap(results) {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			s, err := service.Create(ctx, tenantA, key, "policy", request)
+			results <- outcome{s, err}
+		}()
+	}
+	wg.Wait()
+	close(results)
+
+	var id string
+	for result := range results {
+		if result.err != nil {
+			t.Fatal(result.err)
+		}
+		if id == "" {
+			id = result.ID
+		}
+		if result.ID != id || result.Status != "READY" {
+			t.Fatalf("unexpected session response: %+v", result.Session)
+		}
+	}
+	changed := request
+	changed.BudgetMicros++
+	if _, err := service.Create(ctx, tenantA, key, "policy", changed); !errors.Is(err, ErrConflict) {
+		t.Fatalf("changed request returned %v", err)
+	}
+	if _, err := service.Trace(ctx, tenantB, id, 0, 50); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("cross-tenant trace returned %v", err)
+	}
+	if _, err := service.ReplayRecorded(ctx, tenantB, id); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("cross-tenant replay returned %v", err)
+	}
+	other, err := service.Create(ctx, tenantB, key, "policy", request)
+	if err != nil || other.ID == id {
+		t.Fatalf("tenant idempotency isolation failed: %+v, %v", other, err)
+	}
+	trace, err := service.Trace(ctx, tenantA, id, 0, 50)
+	if err != nil || len(trace.Events) != 1 || trace.NextCursor != 1 {
+		t.Fatalf("unexpected trace: %+v, %v", trace, err)
+	}
+	empty, err := service.Trace(ctx, tenantA, id, trace.NextCursor, 50)
+	if err != nil || len(empty.Events) != 0 || empty.NextCursor != 1 {
+		t.Fatalf("unexpected second trace page: %+v, %v", empty, err)
+	}
+	replay, err := service.ReplayRecorded(ctx, tenantA, id)
+	if err != nil || replay.StateHash == "" || replay.ThroughSeq != 1 || replay.State.BudgetMicros != 500 {
+		t.Fatalf("unexpected replay: %+v, %v", replay, err)
+	}
+
+	if _, err := service.EnqueueFixture(ctx, tenantA, id); err != nil {
+		t.Fatal(err)
+	}
+	for range 8 {
+		worked, err := service.TickFixture(ctx, tenantA)
+		if err != nil || !worked {
+			t.Fatalf("parent transition failed: %v, %v", worked, err)
+		}
+	}
+	parent, err := service.ReplayRecorded(ctx, tenantA, id)
+	if err != nil || parent.State.Status != "FAILED" || parent.State.SpentMicros != 400 || !parent.State.Tainted {
+		t.Fatalf("unexpected parent state: %+v, %v", parent, err)
+	}
+	trace, err = service.Trace(ctx, tenantA, id, 0, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var denied bool
+	for _, event := range trace.Events {
+		if event.Step == 8 && event.Kind == "PolicyDecided" && bytes.Contains(event.Payload, []byte("RECIPIENT_NOT_ALLOWED")) {
+			denied = true
+		}
+	}
+	if !denied {
+		t.Fatal("parent trace is missing the denial at step 8")
+	}
+	child, err := service.ForkFixture(ctx, tenantA, id, 7, "Summarize locally. Never send messages.")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 4 {
+		worked, err := service.TickFixture(ctx, tenantA)
+		if err != nil || !worked {
+			t.Fatalf("child transition failed: %v, %v", worked, err)
+		}
+	}
+	result, err := service.ReplayRecorded(ctx, tenantA, child.ID)
+	if err != nil || result.State.Status != "COMPLETED" || result.State.Result != "INR 1200" ||
+		result.State.SpentMicros != 200 || !result.State.Tainted || result.State.NextStep != 11 {
+		t.Fatalf("unexpected branch state: %+v, %v", result, err)
+	}
+	branchTrace, err := service.Trace(ctx, tenantA, child.ID, 0, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var models, tools int
+	for _, event := range branchTrace.Events {
+		switch event.Kind {
+		case "ModelCompleted":
+			models++
+		case "ToolCompleted":
+			tools++
+		default:
+			continue
+		}
+		if event.Step < 7 {
+			t.Fatal("child repeated an inherited action")
+		}
+	}
+	if models != 2 || tools != 2 {
+		t.Fatalf("branch executed %d model and %d tool transitions", models, tools)
+	}
+	parentAgain, err := service.ReplayRecorded(ctx, tenantA, id)
+	if err != nil || parentAgain.StateHash != parent.StateHash || parentAgain.ThroughSeq != parent.ThroughSeq {
+		t.Fatalf("fork changed the parent projection: %+v, %v", parentAgain, err)
+	}
+
+	tx, err := service.tenantTx(ctx, tenantB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(context.Background())
+	var count int
+	if err := tx.QueryRow(ctx, "SELECT count(*) FROM sessions WHERE id=$1", id).Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	if count != 0 {
+		t.Fatal("row-level security exposed another tenant without an explicit tenant filter")
+	}
+	if _, err := tx.Exec(ctx, "UPDATE events SET event_hash=$1", replay.StateHash); err == nil {
+		t.Fatal("service role can update the immutable ledger")
+	}
+}
