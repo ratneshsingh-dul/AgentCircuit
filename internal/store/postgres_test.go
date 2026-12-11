@@ -8,6 +8,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/ratneshsingh-dul/AgentCircuit/internal/runtime"
 )
 
 func TestPostgresSessions(t *testing.T) {
@@ -177,6 +179,48 @@ func TestPostgresSessions(t *testing.T) {
 	if err != nil || parentAgain.StateHash != parent.StateHash || parentAgain.ThroughSeq != parent.ThroughSeq {
 		t.Fatalf("fork changed the parent projection: %+v, %v", parentAgain, err)
 	}
+	t.Run("expired local lease cannot commit", func(t *testing.T) {
+		local, err := service.Create(ctx, tenantA, "local-lease", "policy", CreateSession{Mode: "MANAGED", Workflow: runtime.LocalInvoiceWorkflow})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := service.EnqueueInvoice(ctx, tenantA, local.ID, true); err != nil {
+			t.Fatal(err)
+		}
+		if first, err := service.claimLocalInvoice(ctx, tenantA); err != nil || first != nil {
+			t.Fatalf("expected the fixture read before claiming inference: %v, %v", first, err)
+		}
+		old, err := service.claimLocalInvoice(ctx, tenantA)
+		if err != nil || old == nil {
+			t.Fatalf("missing initial lease: %v", err)
+		}
+		if duplicate, err := service.claimLocalInvoice(ctx, tenantA); err != nil || duplicate != nil {
+			t.Fatalf("another worker claimed an active lease: %v, %v", duplicate, err)
+		}
+		if _, err := admin.pool.Exec(ctx, `UPDATE jobs SET lease_until=clock_timestamp()-interval '1 second'
+			WHERE tenant_id=$1 AND session_id=$2 AND step_index=2`, tenantA, local.ID); err != nil {
+			t.Fatal(err)
+		}
+		fresh, err := service.claimLocalInvoice(ctx, tenantA)
+		if err != nil || fresh == nil || fresh.fence <= old.fence {
+			t.Fatalf("expired inference was not reclaimed with a new fence: %v, %v", fresh, err)
+		}
+		if err := service.finishLocalInvoice(ctx, tenantA, *old, runtime.LocalInvoiceUnavailable()); err != nil {
+			t.Fatal(err)
+		}
+		mid, err := service.ReplayRecorded(ctx, tenantA, local.ID)
+		if err != nil || mid.State.Status != "RUNNING" {
+			t.Fatalf("stale worker changed the workflow: %+v, %v", mid, err)
+		}
+		completion := runtime.LocalCompletion{Model: "fixture", Summary: "INR 1200"}
+		if err := service.finishLocalInvoice(ctx, tenantA, *fresh, runtime.LocalInvoiceFinished(fresh.state, completion)); err != nil {
+			t.Fatal(err)
+		}
+		finished, err := service.ReplayRecorded(ctx, tenantA, local.ID)
+		if err != nil || finished.State.Status != "COMPLETED" || finished.ThroughSeq != mid.ThroughSeq+2 {
+			t.Fatalf("current lease did not record one completion: %+v, %v", finished, err)
+		}
+	})
 
 	tx, err := service.tenantTx(ctx, tenantB)
 	if err != nil {

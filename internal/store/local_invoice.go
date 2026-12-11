@@ -67,7 +67,7 @@ func (s *Store) claimLocalInvoice(ctx context.Context, tenant string) (*localInv
 	}
 	claim := &localInvoiceClaim{position: p, state: state, input: input}
 	err = tx.QueryRow(ctx, `UPDATE jobs SET status='RUNNING', fence=fence+1,
-		lease_until=clock_timestamp() + interval '45 seconds'
+		lease_until=clock_timestamp() + interval '120 seconds'
 		WHERE tenant_id=$1 AND session_id=$2 AND step_index=$3
 		  AND (status='READY' OR (status='RUNNING' AND lease_until<=clock_timestamp()))
 		RETURNING fence`, tenant, p.session.ID, p.session.NextStep).Scan(&claim.fence)

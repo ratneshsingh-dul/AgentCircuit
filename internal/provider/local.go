@@ -67,7 +67,7 @@ func NewLocal(rawURL string) (*Local, error) {
 	return &Local{
 		endpoint: u.String(),
 		client: &http.Client{
-			Timeout: 30 * time.Second,
+			Timeout: 90 * time.Second,
 			CheckRedirect: func(*http.Request, []*http.Request) error {
 				return http.ErrUseLastResponse
 			},
@@ -77,7 +77,7 @@ func NewLocal(rawURL string) (*Local, error) {
 				MaxIdleConns:           4,
 				MaxIdleConnsPerHost:    4,
 				IdleConnTimeout:        30 * time.Second,
-				ResponseHeaderTimeout:  20 * time.Second,
+				ResponseHeaderTimeout:  80 * time.Second,
 				MaxResponseHeaderBytes: 16 * 1024,
 			},
 		},

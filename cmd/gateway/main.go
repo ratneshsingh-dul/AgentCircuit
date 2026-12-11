@@ -105,7 +105,7 @@ func run(ctx context.Context, logger *slog.Logger, args []string) error {
 		workers.Add(1)
 		go func() {
 			defer workers.Done()
-			runInvoiceWorker(workerCtx, logger, principals, 40*time.Second, func(ctx context.Context, tenant string) error {
+			runInvoiceWorker(workerCtx, logger, principals, 100*time.Second, func(ctx context.Context, tenant string) error {
 				return st.TickLocalInvoice(ctx, tenant, local.summarize)
 			})
 		}()
