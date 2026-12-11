@@ -14,6 +14,7 @@ var ErrInvalidFork = errors.New("requested fixture fork is unavailable")
 
 type position struct {
 	session   Session
+	workflow  string
 	seq       int64
 	hash      string
 	stateHash string
@@ -22,10 +23,10 @@ type position struct {
 func lockPosition(ctx context.Context, tx pgx.Tx, tenant, id string) (position, error) {
 	var p position
 	err := tx.QueryRow(ctx, `SELECT id::text, mode, status, next_step, parent_id::text,
-		fork_step, next_seq, last_event_hash, state_hash FROM sessions
+		fork_step, workflow_version, next_seq, last_event_hash, state_hash FROM sessions
 		WHERE tenant_id=$1 AND id=$2 FOR UPDATE`, tenant, id).Scan(
 		&p.session.ID, &p.session.Mode, &p.session.Status, &p.session.NextStep,
-		&p.session.ParentID, &p.session.ForkStep, &p.seq, &p.hash, &p.stateHash)
+		&p.session.ParentID, &p.session.ForkStep, &p.workflow, &p.seq, &p.hash, &p.stateHash)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return position{}, ErrNotFound
 	}
@@ -33,6 +34,10 @@ func lockPosition(ctx context.Context, tx pgx.Tx, tenant, id string) (position, 
 }
 
 func (s *Store) EnqueueFixture(ctx context.Context, tenant, id string) (Session, error) {
+	return s.EnqueueInvoice(ctx, tenant, id, false)
+}
+
+func (s *Store) EnqueueInvoice(ctx context.Context, tenant, id string, localEnabled bool) (Session, error) {
 	tx, err := s.tenantTx(ctx, tenant)
 	if err != nil {
 		return Session{}, err
@@ -44,6 +49,9 @@ func (s *Store) EnqueueFixture(ctx context.Context, tenant, id string) (Session,
 	}
 	if p.session.Mode != "MANAGED" {
 		return Session{}, ErrUnsupportedRun
+	}
+	if p.workflow == runtime.LocalInvoiceWorkflow && !localEnabled {
+		return Session{}, ErrLocalProviderDisabled
 	}
 	if p.session.Status == "READY" || p.session.Status == "RUNNING" {
 		if err := queueFixtureStep(ctx, tx, tenant, id, p.session.NextStep); err != nil {
@@ -68,19 +76,10 @@ func (s *Store) TickFixture(ctx context.Context, tenant string) (bool, error) {
 		return false, err
 	}
 	defer tx.Rollback(context.Background())
-	var id string
-	err = tx.QueryRow(ctx, `SELECT s.id::text FROM sessions s JOIN jobs j
-		ON j.tenant_id=s.tenant_id AND j.session_id=s.id AND j.step_index=s.next_step
-		WHERE s.tenant_id=$1 AND s.workflow_version=$2 AND s.mode='MANAGED'
-		  AND s.status IN ('READY','RUNNING') AND j.status='READY'
-		ORDER BY s.created_at, s.id LIMIT 1 FOR UPDATE OF s SKIP LOCKED`, tenant, runtime.InvoiceWorkflow).Scan(&id)
-	if errors.Is(err, pgx.ErrNoRows) {
+	p, err := nextInvoice(ctx, tx, tenant, runtime.InvoiceWorkflow)
+	if errors.Is(err, ErrNotFound) {
 		return false, nil
 	}
-	if err != nil {
-		return false, err
-	}
-	p, err := lockPosition(ctx, tx, tenant, id)
 	if err != nil {
 		return false, err
 	}
@@ -92,8 +91,32 @@ func (s *Store) TickFixture(ctx context.Context, tenant string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	if err := appendFixture(ctx, tx, tenant, p, &state, p.session.NextStep, transitions); err != nil {
+	if err := finishReadyInvoice(ctx, tx, tenant, p, state, transitions); err != nil {
 		return false, err
+	}
+	return true, tx.Commit(ctx)
+}
+
+func nextInvoice(ctx context.Context, tx pgx.Tx, tenant, workflow string) (position, error) {
+	var id string
+	err := tx.QueryRow(ctx, `SELECT s.id::text FROM sessions s JOIN jobs j
+		ON j.tenant_id=s.tenant_id AND j.session_id=s.id AND j.step_index=s.next_step
+		WHERE s.tenant_id=$1 AND s.workflow_version=$2 AND s.mode='MANAGED'
+		  AND s.status IN ('READY','RUNNING')
+		  AND (j.status='READY' OR ($2=$3 AND j.status='RUNNING' AND j.lease_until<=clock_timestamp()))
+		ORDER BY s.created_at, s.id LIMIT 1 FOR UPDATE OF s SKIP LOCKED`, tenant, workflow, runtime.LocalInvoiceWorkflow).Scan(&id)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return position{}, ErrNotFound
+	}
+	if err != nil {
+		return position{}, err
+	}
+	return lockPosition(ctx, tx, tenant, id)
+}
+
+func finishReadyInvoice(ctx context.Context, tx pgx.Tx, tenant string, p position, state runtime.State, transitions []runtime.Transition) error {
+	if err := appendFixture(ctx, tx, tenant, p, &state, p.session.NextStep, transitions); err != nil {
+		return err
 	}
 	status := "COMPLETED"
 	if state.Status == "PAUSED_BUDGET" {
@@ -101,19 +124,17 @@ func (s *Store) TickFixture(ctx context.Context, tenant string) (bool, error) {
 	}
 	tag, err := tx.Exec(ctx, `UPDATE jobs SET status=$4,fence=fence+1
 		WHERE tenant_id=$1 AND session_id=$2 AND step_index=$3 AND status='READY'`,
-		tenant, id, p.session.NextStep, status)
+		tenant, p.session.ID, p.session.NextStep, status)
 	if err != nil {
-		return false, err
+		return err
 	}
 	if tag.RowsAffected() != 1 {
-		return false, ErrUnsupportedRun
+		return ErrUnsupportedRun
 	}
 	if state.Status == "RUNNING" {
-		if err := queueFixtureStep(ctx, tx, tenant, id, state.NextStep); err != nil {
-			return false, err
-		}
+		return queueFixtureStep(ctx, tx, tenant, p.session.ID, state.NextStep)
 	}
-	return true, tx.Commit(ctx)
+	return nil
 }
 
 // checkedState verifies both the active hash chain and the requested boundary.
@@ -218,7 +239,7 @@ func (s *Store) ForkFixture(ctx context.Context, tenant, parentID string, forkSt
 	if err != nil {
 		return Session{}, err
 	}
-	if parent.session.Mode != "MANAGED" || parent.session.ParentID != nil || parent.session.Status != "FAILED" {
+	if parent.workflow != runtime.InvoiceWorkflow || parent.session.Mode != "MANAGED" || parent.session.ParentID != nil || parent.session.Status != "FAILED" {
 		return Session{}, ErrInvalidFork
 	}
 	state, err := checkedState(ctx, tx, tenant, parent, forkStep-1)
