@@ -30,8 +30,11 @@ func main() {
 }
 
 func run(ctx context.Context, logger *slog.Logger, args []string) error {
+	if len(args) == 1 && args[0] == "check-provider" {
+		return checkLocalProvider(ctx, logger)
+	}
 	if len(args) > 1 || (len(args) == 1 && args[0] != "migrate") {
-		return errors.New("usage: gateway [migrate]")
+		return errors.New("usage: gateway [migrate|check-provider]")
 	}
 	migrate := len(args) == 1
 	dsnKey := "DATABASE_URL"
