@@ -20,7 +20,7 @@ Plan six useful commits per day, for 72 across the delivery window. Each commit 
 
 Beyond the report baseline, keep improvements tied to measured gaps in the invoice demo, fault recovery, trace usability, or deployment. Record the gap and the verification alongside each improvement.
 
-Use local services and free tooling. Purchases, paid model calls, and deployments that require billing are outside this delivery scope.
+Use local services and free tooling. Purchases, paid model calls, and deployments that require billing need the owner's explicit approval. Exercise provider contracts with local inference or fixture servers while developing the free version.
 
 ## Dependency order
 
@@ -31,4 +31,4 @@ Use local services and free tooling. Purchases, paid model calls, and deployment
 5. Finish replay, branching, the trace console and the golden demo.
 6. Run the release gates and exercise the report’s extensions with separate acceptance checks.
 
-The disposable fixture is used to exercise the real persistence and policy paths. Real providers and the isolated runner require their respective credentials and environment for final integration tests. Fixture metrics and live-provider metrics must be reported with their measurement conditions.
+The disposable fixture exercises the real persistence and policy paths. The local invoice integration tests verify inference, model provenance, and replay without a second call. The isolated runner requires its own Linux verification environment. Record the fixture, model, and environment alongside measurements.

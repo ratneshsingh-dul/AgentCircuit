@@ -1,6 +1,6 @@
 # AgentCircuit
 
-AgentCircuit is an execution firewall and replay runtime for AI agents. The current implementation provides a Go gateway, PostgreSQL migrations, authenticated tenant-scoped session creation, cursor-based traces, a durable scripted invoice workflow, and hash-verified replay and checkpoint branching for that fixture. SQL, Python, and model outputs in the current fixture are simulated. The gateway does not connect to model providers or execute arbitrary code in this version. See [implementation and release gates](docs/implementation.md) for the remaining report scope.
+AgentCircuit is an execution firewall and replay runtime for AI agents. It provides a Go gateway, authenticated tenant-scoped sessions, PostgreSQL traces, and hash-verified replay. The scripted invoice workflow demonstrates policy denial and checkpoint branching. An opt-in workflow reads the same synthetic invoice and summarizes it with a locally hosted model. See [implementation and release gates](docs/implementation.md) for the remaining report scope.
 
 ## Run the gateway locally
 
@@ -64,6 +64,39 @@ curl --fail-with-body -sS -H "$auth" -H 'Content-Type: application/json' \
 
 Create keys reserve a seven-day minimum retry horizon and are currently retained indefinitely. Repeating a create with the same request returns the original session response. A changed request under the same tenant and key returns HTTP 409.
 
+## Run the invoice workflow with a local model
+
+The default scripted demo needs no model server. For local inference, use an already-installed model and a server that runs inference on your machine. With Ollama, start the server with `OLLAMA_NO_CLOUD=1` and confirm the startup log reports that cloud is disabled. [Ollama local-only configuration](https://docs.ollama.com/faq#how-do-i-disable-ollamas-cloud-features)
+
+The installed-model smoke test passed with `qwen2.5:3b` on CPU. If Ollama on Windows stalls while warming up an NVIDIA GPU, start the local server with `CUDA_VISIBLE_DEVICES=-1` and `OLLAMA_VULKAN=0` to run it on CPU. [Ollama hardware configuration](https://docs.ollama.com/gpu#gpu-selection)
+
+Set these variables before starting the gateway. Use the loopback port of your local server and replace the model ID with a model it already has installed.
+
+```sh
+export LOCAL_PROVIDER_URL=http://127.0.0.1:11434/v1/chat/completions
+export LOCAL_PROVIDER_MODEL=qwen2.5:3b
+go run ./cmd/gateway check-provider
+```
+
+The probe sends a fixed prompt. The adapter accepts literal loopback IPs and bypasses proxies, redirects, and API credentials. Start the gateway with those variables set, then create a managed session with workflow `invoice-local-v1`.
+
+```sh
+local_id="$(curl --fail-with-body -sS http://127.0.0.1:8080/v1/sessions \
+  -H "$auth" -H "Idempotency-Key: local-model-1" -H 'Content-Type: application/json' \
+  -d '{"mode":"MANAGED","workflow":"invoice-local-v1","budget_micros":0}' | jq -er '.session_id')"
+curl --fail-with-body -sS -X POST -H "$auth" "http://127.0.0.1:8080/v1/sessions/$local_id/run"
+curl --fail-with-body -sS -H "$auth" "http://127.0.0.1:8080/v1/sessions/$local_id/trace"
+```
+
+Use a new idempotency key for each separate run. The first step reads the synthetic invoice through the fixture policy. The second step asks the local model for its total, verifies it against the fixture, and records the model ID and reported token usage. A failed model request or incorrect summary ends the run as `FAILED`. Once the trace reports `COMPLETED`, replay the recorded result with this request:
+
+```sh
+curl --fail-with-body -sS -H "$auth" -H 'Content-Type: application/json' \
+  -d '{"mode":"recorded"}' "http://127.0.0.1:8080/v1/sessions/$local_id/replay"
+```
+
+Recorded replay returns the persisted result without inference. `INR 1200` is the synthetic invoice amount. `spent_micros` stays at `0` for the local model.
+
 ## Verify
 
-Run `go vet ./...` and `go test ./...`. To exercise PostgreSQL locally, set `TEST_ADMIN_DATABASE_URL` and `TEST_DATABASE_URL` to the equivalent DSNs for a disposable database and run `go test ./internal/store -count=1`. Linux CI uses PostgreSQL 16 and the race detector.
+Run `go vet ./...` and `go test ./...`. To exercise PostgreSQL locally, set `TEST_ADMIN_DATABASE_URL` and `TEST_DATABASE_URL` to the equivalent DSNs for a disposable database and run `go test -count=1 ./...`. Linux CI uses PostgreSQL 16, the race detector, and a fake loopback model server. Set both `LOCAL_PROVIDER_URL` and `LOCAL_PROVIDER_MODEL` to also verify inference against your installed model.
