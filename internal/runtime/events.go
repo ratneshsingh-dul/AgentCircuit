@@ -105,17 +105,19 @@ type StartPayload struct {
 }
 
 type State struct {
-	Mode         string    `json:"mode"`
-	Workflow     string    `json:"workflow_version"`
-	PolicyHash   string    `json:"policy_hash"`
-	Status       string    `json:"status"`
-	NextStep     int       `json:"next_step"`
-	BudgetMicros int64     `json:"budget_micros"`
-	Tainted      bool      `json:"tainted"`
-	SpentMicros  int64     `json:"spent_micros,omitempty"`
-	Pending      *Proposal `json:"pending,omitempty"`
-	Result       string    `json:"result,omitempty"`
-	Branched     bool      `json:"branched,omitempty"`
+	Mode                string           `json:"mode"`
+	Workflow            string           `json:"workflow_version"`
+	PolicyHash          string           `json:"policy_hash"`
+	Status              string           `json:"status"`
+	NextStep            int              `json:"next_step"`
+	BudgetMicros        int64            `json:"budget_micros"`
+	Tainted             bool             `json:"tainted"`
+	SpentMicros         int64            `json:"spent_micros,omitempty"`
+	Pending             *Proposal        `json:"pending,omitempty"`
+	Result              string           `json:"result,omitempty"`
+	Branched            bool             `json:"branched,omitempty"`
+	GuardPending        *GuardRequest    `json:"guard_pending,omitempty"`
+	LastGuardCompletion *GuardCompletion `json:"last_guard_completion,omitempty"`
 }
 
 func Reduce(events []Event) (State, error) {
@@ -166,6 +168,9 @@ func (s *State) Apply(event Event) error {
 	}
 	if s.NextStep == 0 {
 		return errors.New("event precedes run start")
+	}
+	if s.Mode == "GUARD_ONLY" {
+		return s.applyGuardEvent(event)
 	}
 	switch event.Kind {
 	case BoundaryPatched:

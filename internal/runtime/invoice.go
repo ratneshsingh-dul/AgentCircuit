@@ -123,6 +123,8 @@ func FixtureTracePayload(event Event) (json.RawMessage, error) {
 		payload = &StartPayload{}
 	case RunForked:
 		payload = &ForkLineage{}
+	case ModelRequested:
+		payload = &GuardRequest{}
 	case PolicyDecided:
 		payload = &Decision{}
 	case RunCompleted, RunFailed, RunPaused:
@@ -136,15 +138,18 @@ func FixtureTracePayload(event Event) (json.RawMessage, error) {
 		}
 		return json.Marshal(map[string]string{"tool": call.Tool, "tool_call_id": call.ID})
 	case ModelCompleted:
-		var local LocalCompletion
-		if err := json.Unmarshal(event.Payload, &local); err != nil {
+		var guard GuardCompletion
+		if err := json.Unmarshal(event.Payload, &guard); err != nil {
 			return nil, err
 		}
-		if local.Model != "" {
+		if guard.RequestHash != "" {
+			return json.Marshal(guard)
+		}
+		if guard.Model != "" {
 			return json.Marshal(struct {
 				Model string      `json:"model"`
 				Usage *TokenUsage `json:"usage,omitempty"`
-			}{local.Model, local.Usage})
+			}{guard.Model, guard.Usage})
 		}
 		var action FixtureAction
 		if err := json.Unmarshal(event.Payload, &action); err != nil {
