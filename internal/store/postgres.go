@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"crypto/cipher"
 	"errors"
 	"fmt"
 	"sort"
@@ -12,7 +13,8 @@ import (
 )
 
 type Store struct {
-	pool *pgxpool.Pool
+	pool        *pgxpool.Pool
+	guardCipher cipher.AEAD
 }
 
 func Open(ctx context.Context, dsn string) (*Store, error) {
