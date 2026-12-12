@@ -38,6 +38,7 @@ type Usage struct {
 }
 
 type Result struct {
+	Created      int64
 	Content      string
 	FinishReason string
 	Usage        *Usage
@@ -88,27 +89,46 @@ func (p *Local) Close() {
 	p.client.CloseIdleConnections()
 }
 
-func (p *Local) Complete(ctx context.Context, req Request) (Result, error) {
+// Validate checks the exact wire representation before callers persist intent.
+func (req Request) Validate() error {
+	_, err := req.encode()
+	return err
+}
+
+func (req Request) encode() ([]byte, error) {
 	if strings.TrimSpace(req.Model) == "" || len(req.Model) > 256 ||
 		req.MaxTokens < 1 || req.MaxTokens > 2048 || len(req.Messages) == 0 || len(req.Messages) > 64 {
-		return Result{}, errors.New("invalid local model request")
+		return nil, errors.New("invalid local model request")
 	}
+	rawSize := 0
 	for _, m := range req.Messages {
 		switch m.Role {
 		case "system", "user", "assistant":
 		default:
-			return Result{}, errors.New("unsupported local model message role")
+			return nil, errors.New("unsupported local model message role")
 		}
+		if len(m.Content) > maxRequestBytes-rawSize {
+			return nil, errors.New("local model request exceeds the size limit")
+		}
+		rawSize += len(m.Content)
 	}
 	body, err := json.Marshal(struct {
 		Request
 		Temperature float64 `json:"temperature"`
 	}{Request: req})
 	if err != nil {
-		return Result{}, err
+		return nil, err
 	}
 	if len(body) > maxRequestBytes {
-		return Result{}, errors.New("local model request exceeds the size limit")
+		return nil, errors.New("local model request exceeds the size limit")
+	}
+	return body, nil
+}
+
+func (p *Local) Complete(ctx context.Context, req Request) (Result, error) {
+	body, err := req.encode()
+	if err != nil {
+		return Result{}, err
 	}
 	post, err := http.NewRequestWithContext(ctx, http.MethodPost, p.endpoint, bytes.NewReader(body))
 	if err != nil {

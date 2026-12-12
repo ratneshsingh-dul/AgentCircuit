@@ -85,3 +85,18 @@ func TestLocalProviderRefusesRedirectsAndOversizedResponses(t *testing.T) {
 func testRequest() Request {
 	return Request{Model: "fixture", Messages: []Message{{Role: "user", Content: "Ready?"}}, MaxTokens: 16}
 }
+
+func TestRequestValidationChecksEncodedSize(t *testing.T) {
+	req := testRequest()
+	if err := req.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	req.Messages[0].Content = strings.Repeat("<", maxRequestBytes/2)
+	if err := req.Validate(); err == nil {
+		t.Fatal("accepted an oversized encoded request")
+	}
+	req.Messages[0] = Message{Role: "tool", Content: "untrusted tool response"}
+	if err := req.Validate(); err == nil {
+		t.Fatal("accepted a tool response on the text-only adapter")
+	}
+}
