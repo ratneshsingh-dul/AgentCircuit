@@ -97,6 +97,28 @@ curl --fail-with-body -sS -H "$auth" -H 'Content-Type: application/json' \
 
 Recorded replay returns the persisted result without inference. `INR 1200` is the synthetic invoice amount. `spent_micros` stays at `0` for the local model.
 
+## Send a local chat request through the gateway
+
+`GUARD_ONLY` lets a client supply its own conversation and receive a text completion from the operator-configured local model. The gateway authenticates the tenant, checks the session and model, serializes turns for that session, and bounds each request. This endpoint currently supports non-streaming text. Streaming and tool calls are pending release gates.
+
+Use the same cloud-disabled local server described above. Before starting the gateway, set `GUARD_REPLY_KEY_HEX` to a stable 32-byte key encoded as 64 hex characters. For a new local installation, generate it once with `openssl rand -hex 32` and keep it in the ignored `.env` file loaded by the setup instructions. Each gateway serving the same database needs the same key to return cached replies after a restart.
+
+```sh
+base=http://127.0.0.1:8080
+chat_session="$(curl --fail-with-body -sS "$base/v1/sessions" -H "$auth" \
+  -H 'Idempotency-Key: chat-session-1' -H 'Content-Type: application/json' \
+  -d '{"mode":"GUARD_ONLY","workflow":"guard-chat-v1","budget_micros":0}' | jq -er '.session_id')"
+chat_body="$(jq -cn --arg model "$LOCAL_PROVIDER_MODEL" \
+  '{model:$model,messages:[{role:"user",content:"Reply with the word ready."}],max_tokens:32}')"
+curl --fail-with-body -sS "$base/v1/chat/completions" -H "$auth" \
+  -H "X-Session-ID: $chat_session" -H 'Idempotency-Key: chat-turn-1' \
+  -H 'Content-Type: application/json' -d "$chat_body"
+```
+
+Repeat the last command to retrieve the completed response. Use a new key for a new turn and include any conversation history the model needs in `messages`. Reusing a key for different content returns a conflict. If a process dies after recording intent, the gateway blocks new dispatch for that session while the outcome is uncertain.
+
+The event log contains digests and model metadata. The response cache uses AES-256-GCM and binds each encrypted response to its tenant, session, idempotency key and request digest. The trace and recorded replay expose audit metadata. The chat endpoint returns the cached text to an authenticated retry.
+
 ## Verify
 
 Run `go vet ./...` and `go test ./...`. To exercise PostgreSQL locally, set `TEST_ADMIN_DATABASE_URL` and `TEST_DATABASE_URL` to the equivalent DSNs for a disposable database and run `go test -count=1 ./...`. Linux CI uses PostgreSQL 16, the race detector, and a fake loopback model server. Set both `LOCAL_PROVIDER_URL` and `LOCAL_PROVIDER_MODEL` to also verify inference against your installed model.
