@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -80,6 +81,10 @@ func run(ctx context.Context, logger *slog.Logger, args []string) error {
 	if local != nil {
 		defer local.client.Close()
 	}
+	st, chatModel, err := configureChat(st, local, os.Getenv("GUARD_REPLY_KEY_HEX"))
+	if err != nil {
+		return err
+	}
 	policyHash, err := runtime.Digest("invoice-fixture-policy-v1")
 	if err != nil {
 		return err
@@ -88,9 +93,10 @@ func run(ctx context.Context, logger *slog.Logger, args []string) error {
 	if addr == "" {
 		addr = "127.0.0.1:8080"
 	}
-	server := &http.Server{Addr: addr, Handler: api.New(st, principals, policyHash, local != nil, logger),
+	server := &http.Server{Addr: addr, Handler: api.New(st, principals, policyHash, chatModel, logger),
+		BaseContext:       func(net.Listener) context.Context { return ctx },
 		ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second,
-		WriteTimeout: 15 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 16 * 1024}
+		WriteTimeout: 115 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 16 * 1024}
 	workerCtx, stopWorker := context.WithCancel(ctx)
 	var workers sync.WaitGroup
 	workers.Add(1)

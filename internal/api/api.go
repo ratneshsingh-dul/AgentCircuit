@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
@@ -14,13 +15,15 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ratneshsingh-dul/AgentCircuit/internal/provider"
 	"github.com/ratneshsingh-dul/AgentCircuit/internal/runtime"
 	"github.com/ratneshsingh-dul/AgentCircuit/internal/store"
 )
 
 var (
-	uuidPattern = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
-	keyPattern  = regexp.MustCompile(`^[A-Za-z0-9._:-]{1,128}$`)
+	uuidPattern       = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+	keyPattern        = regexp.MustCompile(`^[A-Za-z0-9._:-]{1,128}$`)
+	guardPolicyDigest = sha256.Sum256([]byte("guard-chat-local-text-v1"))
 )
 
 func ValidUUID(s string) bool { return uuidPattern.MatchString(s) }
@@ -30,6 +33,12 @@ type Principal struct {
 	TokenDigest [sha256.Size]byte
 }
 
+type LocalModel struct {
+	ID             string
+	EnabledForChat bool
+	Complete       func(context.Context, provider.Request) (provider.Result, error)
+}
+
 type sessionStore interface {
 	Ready(context.Context) error
 	Create(context.Context, string, string, string, store.CreateSession) (store.Session, error)
@@ -37,36 +46,42 @@ type sessionStore interface {
 	ReplayRecorded(context.Context, string, string) (store.RecordedReplay, error)
 	EnqueueInvoice(context.Context, string, string, bool) (store.Session, error)
 	ForkFixture(context.Context, string, string, int, string) (store.Session, error)
+	GuardChat(context.Context, string, string, string, string, provider.Request, func(context.Context, provider.Request) (provider.Result, error)) (provider.Result, error)
 }
 
 type API struct {
-	store        sessionStore
-	principals   []Principal
-	policyHash   string
-	localEnabled bool
-	logger       *slog.Logger
+	store      sessionStore
+	principals []Principal
+	policyHash string
+	local      *LocalModel
+	logger     *slog.Logger
 }
 
-func New(st sessionStore, principals []Principal, policyHash string, localEnabled bool, logger *slog.Logger) http.Handler {
-	a := &API{store: st, principals: principals, policyHash: policyHash, localEnabled: localEnabled, logger: logger}
+func New(st sessionStore, principals []Principal, policyHash string, local *LocalModel, logger *slog.Logger) http.Handler {
+	a := &API{store: st, principals: principals, policyHash: policyHash, local: local, logger: logger}
 	router := http.NewServeMux()
 	router.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 	})
 	router.HandleFunc("GET /readyz", a.ready)
-	router.HandleFunc("POST /v1/sessions", a.authenticated(a.create))
-	router.HandleFunc("GET /v1/sessions/{id}/trace", a.authenticated(a.trace))
-	router.HandleFunc("POST /v1/sessions/{id}/replay", a.authenticated(a.replay))
-	router.HandleFunc("POST /v1/sessions/{id}/run", a.authenticated(a.run))
+	const sessionTimeout = 8 * time.Second
+	router.HandleFunc("POST /v1/sessions", a.authenticated(sessionTimeout, a.create))
+	router.HandleFunc("GET /v1/sessions/{id}/trace", a.authenticated(sessionTimeout, a.trace))
+	router.HandleFunc("POST /v1/sessions/{id}/replay", a.authenticated(sessionTimeout, a.replay))
+	router.HandleFunc("POST /v1/sessions/{id}/run", a.authenticated(sessionTimeout, a.run))
+	router.HandleFunc("POST /v1/chat/completions", a.authenticated(100*time.Second, a.chat))
 	return router
 }
 
-func (a *API) authenticated(next func(http.ResponseWriter, *http.Request, string)) http.HandlerFunc {
+func (a *API) authenticated(timeout time.Duration, next func(http.ResponseWriter, *http.Request, string)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		tokens := r.Header.Values("Authorization")
 		var token string
 		if len(tokens) == 1 {
-			token, _ = strings.CutPrefix(tokens[0], "Bearer ")
+			scheme, credential, ok := strings.Cut(tokens[0], " ")
+			if ok && strings.EqualFold(scheme, "Bearer") {
+				token = credential
+			}
 		}
 		if len(token) < 32 || len(token) > 512 {
 			writeError(w, http.StatusUnauthorized, "AUTH_REQUIRED")
@@ -84,7 +99,7 @@ func (a *API) authenticated(next func(http.ResponseWriter, *http.Request, string
 			return
 		}
 		w.Header().Set("Cache-Control", "no-store")
-		ctx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
+		ctx, cancel := context.WithTimeout(r.Context(), timeout)
 		defer cancel()
 		next(w, r.WithContext(ctx), tenant)
 	}
@@ -101,26 +116,34 @@ func (a *API) ready(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *API) create(w http.ResponseWriter, r *http.Request, tenant string) {
-	keys := r.Header.Values("Idempotency-Key")
-	if len(keys) != 1 || !keyPattern.MatchString(keys[0]) {
-		writeError(w, http.StatusBadRequest, "INVALID_IDEMPOTENCY_KEY")
+	key, ok := idempotencyKey(w, r)
+	if !ok {
 		return
 	}
 	var req store.CreateSession
 	if !decode(w, r, &req) {
 		return
 	}
-	if (req.Mode != "MANAGED" && req.Mode != "GUARD_ONLY") || req.BudgetMicros < 0 ||
-		(req.Workflow != runtime.InvoiceWorkflow && req.Workflow != runtime.LocalInvoiceWorkflow) ||
-		(req.Workflow == runtime.LocalInvoiceWorkflow && req.Mode != "MANAGED") {
+	validMode := req.Mode == "MANAGED" || req.Mode == "GUARD_ONLY"
+	validWorkflow := req.Workflow == runtime.InvoiceWorkflow ||
+		(req.Workflow == runtime.LocalInvoiceWorkflow && req.Mode == "MANAGED") ||
+		(req.Workflow == runtime.GuardChatWorkflow && req.Mode == "GUARD_ONLY")
+	if !validMode || !validWorkflow || req.BudgetMicros < 0 {
 		writeError(w, http.StatusBadRequest, "INVALID_SESSION")
 		return
 	}
-	if req.Workflow == runtime.LocalInvoiceWorkflow && !a.localEnabled {
+	if req.Workflow == runtime.LocalInvoiceWorkflow && a.local == nil {
 		a.storeError(w, store.ErrLocalProviderDisabled)
 		return
 	}
-	result, err := a.store.Create(r.Context(), tenant, keys[0], a.policyHash, req)
+	if req.Workflow == runtime.GuardChatWorkflow && !a.chatEnabled(w) {
+		return
+	}
+	policy := a.policyHash
+	if req.Mode == "GUARD_ONLY" {
+		policy = hex.EncodeToString(guardPolicyDigest[:])
+	}
+	result, err := a.store.Create(r.Context(), tenant, key, policy, req)
 	if err != nil {
 		a.storeError(w, err)
 		return
@@ -166,7 +189,7 @@ func (a *API) run(w http.ResponseWriter, r *http.Request, tenant string) {
 		writeError(w, http.StatusBadRequest, "INVALID_SESSION_ID")
 		return
 	}
-	s, err := a.store.EnqueueInvoice(r.Context(), tenant, id, a.localEnabled)
+	s, err := a.store.EnqueueInvoice(r.Context(), tenant, id, a.local != nil)
 	if err != nil {
 		a.storeError(w, err)
 		return
@@ -238,6 +261,18 @@ func (a *API) storeError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusConflict, "IDEMPOTENCY_MISMATCH")
 	case errors.Is(err, store.ErrLocalProviderDisabled):
 		writeError(w, http.StatusServiceUnavailable, "LOCAL_PROVIDER_DISABLED")
+	case errors.Is(err, store.ErrGuardStorageDisabled):
+		writeError(w, http.StatusServiceUnavailable, "GUARD_STORAGE_DISABLED")
+	case errors.Is(err, store.ErrGuardMode):
+		writeError(w, http.StatusConflict, "GUARD_ONLY_REQUIRED")
+	case errors.Is(err, store.ErrGuardBusy):
+		writeError(w, http.StatusConflict, "GUARD_REQUEST_PENDING")
+	case errors.Is(err, store.ErrGuardUnknown):
+		writeError(w, http.StatusConflict, "GUARD_OUTCOME_UNKNOWN")
+	case errors.Is(err, store.ErrGuardModel):
+		writeError(w, http.StatusBadRequest, "MODEL_NOT_ALLOWED")
+	case errors.Is(err, store.ErrGuardProvider):
+		writeError(w, http.StatusBadGateway, "LOCAL_PROVIDER_FAILED")
 	case errors.Is(err, store.ErrInvalidFork), errors.Is(err, store.ErrUnsupportedRun):
 		writeError(w, http.StatusConflict, "FIXTURE_ACTION_UNAVAILABLE")
 	case errors.Is(err, store.ErrReplayUnavailable):

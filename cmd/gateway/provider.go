@@ -2,18 +2,41 @@ package main
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
 	"log/slog"
 	"os"
 	"strings"
 
+	"github.com/ratneshsingh-dul/AgentCircuit/internal/api"
 	"github.com/ratneshsingh-dul/AgentCircuit/internal/provider"
 	"github.com/ratneshsingh-dul/AgentCircuit/internal/runtime"
+	"github.com/ratneshsingh-dul/AgentCircuit/internal/store"
 )
 
 type localProvider struct {
 	client *provider.Local
 	model  string
+}
+
+func configureChat(st *store.Store, local *localProvider, keyHex string) (*store.Store, *api.LocalModel, error) {
+	if local == nil {
+		return st, nil, nil
+	}
+	model := &api.LocalModel{ID: local.model, Complete: local.client.Complete}
+	if keyHex == "" {
+		return st, model, nil
+	}
+	key, err := hex.DecodeString(keyHex)
+	if err != nil || len(key) != 32 {
+		return nil, nil, errors.New("GUARD_REPLY_KEY_HEX requires a 32-byte hex-encoded key")
+	}
+	st, err = st.WithGuardReplyKey(key)
+	if err != nil {
+		return nil, nil, err
+	}
+	model.EnabledForChat = true
+	return st, model, nil
 }
 
 func loadLocalProvider() (*localProvider, error) {

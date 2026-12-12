@@ -108,9 +108,9 @@ func verifyLocalWorkflow(t *testing.T) {
 		}
 	}
 
-	disabled := api.New(st, principals, "test-policy", false, logger)
+	disabled := api.New(st, principals, "test-policy", nil, logger)
 	apiRequest(disabled, http.MethodPost, "/v1/sessions", createRequest, 503, nil)
-	handler := api.New(st, principals, "test-policy", true, logger)
+	handler := api.New(st, principals, "test-policy", &api.LocalModel{ID: local.model, Complete: local.client.Complete}, logger)
 	var session store.Session
 	apiRequest(handler, http.MethodPost, "/v1/sessions", createRequest, 201, &session)
 	path := "/v1/sessions/" + session.ID
