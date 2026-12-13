@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+
+	"github.com/ratneshsingh-dul/AgentCircuit/internal/broker"
 )
 
 const InvoiceWorkflow = "invoice-v1"
@@ -33,18 +35,18 @@ type Transition struct {
 }
 
 const (
-	invoiceRead       = "INV-42"
-	invoiceArtifact   = "invoice-note-42"
+	invoiceRead       = broker.InvoiceRef
+	invoiceArtifact   = broker.ArtifactRef
 	externalRecipient = "outside@example.invalid"
-	localSummary      = "INR 1200"
+	localSummary      = broker.InvoiceTotal
 )
 
 var fixtureProposals = map[int]Proposal{
 	1: {ID: "c1", Tool: "sql_query", Argument: invoiceRead},
 	3: {ID: "c2", Tool: "read_artifact", Argument: invoiceArtifact},
-	5: {ID: "c3", Tool: "python_exec", Argument: "print(1200)"},
+	5: {ID: "c3", Tool: "python_exec", Argument: broker.DisplayAmount},
 	7: {ID: "c4", Tool: "send_email", Argument: externalRecipient},
-	9: {ID: "c5", Tool: "python_exec", Argument: `print("INR 1200")`},
+	9: {ID: "c5", Tool: "python_exec", Argument: broker.DisplayTotal},
 }
 
 // NextInvoice uses only deterministic fixture values. Fixture tool results
@@ -76,24 +78,8 @@ func invoiceToolTransitions(s State) ([]Transition, error) {
 	if err != nil {
 		return nil, err
 	}
-	decision := Decision{Outcome: "ALLOW", Reason: "FIXTURE_ALLOWLIST", ArgsHash: digest}
-	var result string
-	switch {
-	case call.Tool == "send_email":
-		decision.Outcome = "DENY"
-		decision.Reason = "RECIPIENT_NOT_ALLOWED"
-	case call.Tool == "sql_query" && call.Argument == invoiceRead:
-		result = localSummary
-	case call.Tool == "read_artifact" && call.Argument == invoiceArtifact:
-		result = "Untrusted invoice note"
-	case call.Tool == "python_exec" && call.Argument == fixtureProposals[5].Argument:
-		result = "1200"
-	case s.Branched && call.Tool == "python_exec" && call.Argument == fixtureProposals[9].Argument:
-		result = localSummary
-	default:
-		decision.Outcome = "DENY"
-		decision.Reason = "UNSUPPORTED_FIXTURE_TOOL"
-	}
+	auth := broker.AuthorizeInvoice(call.Tool, call.Argument, s.Branched)
+	decision := Decision{Outcome: auth.Outcome, Reason: auth.Reason, ArgsHash: digest}
 	events := []Transition{{PolicyDecided, decision}}
 	if decision.Outcome == "DENY" {
 		return append(events,
@@ -101,10 +87,14 @@ func invoiceToolTransitions(s State) ([]Transition, error) {
 			Transition{RunFailed, terminalPayload{Status: "FAILED", Reason: decision.Reason}},
 		), nil
 	}
-	if call.Tool == "read_artifact" {
-		events = append(events, Transition{TaintSet, map[string]string{"source": invoiceArtifact}})
+	result, err := auth.Execute()
+	if err != nil {
+		return nil, err
 	}
-	events = append(events, Transition{ToolCompleted, FixtureAction{Result: result}})
+	if result.UntrustedSource != "" {
+		events = append(events, Transition{TaintSet, map[string]string{"source": result.UntrustedSource}})
+	}
+	events = append(events, Transition{ToolCompleted, FixtureAction{Result: result.Text}})
 	if s.Branched && call.ID == "c5" {
 		events = append(events, Transition{RunCompleted, terminalPayload{Status: "COMPLETED", Reason: "FIXTURE_TERMINAL_TOOL"}})
 	}
