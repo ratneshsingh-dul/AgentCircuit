@@ -24,9 +24,10 @@ type FixtureAction struct {
 }
 
 type Decision struct {
-	Outcome  string `json:"outcome"`
-	Reason   string `json:"reason_code"`
-	ArgsHash string `json:"args_hash"`
+	Outcome  string         `json:"outcome"`
+	Reason   string         `json:"reason_code"`
+	ArgsHash string         `json:"args_hash"`
+	Binding  *PolicyBinding `json:"binding,omitempty"`
 }
 
 type Transition struct {
@@ -74,12 +75,11 @@ func NextInvoice(s State) ([]Transition, error) {
 
 func invoiceToolTransitions(s State) ([]Transition, error) {
 	call := *s.Pending
-	digest, err := Digest(call)
+	auth := broker.AuthorizeInvoice(call.Tool, call.Argument, s.Branched)
+	decision, err := invoiceDecision(s, auth.Rule)
 	if err != nil {
 		return nil, err
 	}
-	auth := broker.AuthorizeInvoice(call.Tool, call.Argument, s.Branched)
-	decision := Decision{Outcome: auth.Outcome, Reason: auth.Reason, ArgsHash: digest}
 	events := []Transition{{PolicyDecided, decision}}
 	if decision.Outcome == "DENY" {
 		return append(events,

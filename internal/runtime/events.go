@@ -114,6 +114,7 @@ type State struct {
 	Tainted             bool             `json:"tainted"`
 	SpentMicros         int64            `json:"spent_micros,omitempty"`
 	Pending             *Proposal        `json:"pending,omitempty"`
+	PendingPolicy       *Decision        `json:"pending_policy,omitempty"`
 	Result              string           `json:"result,omitempty"`
 	Branched            bool             `json:"branched,omitempty"`
 	GuardPending        *GuardRequest    `json:"guard_pending,omitempty"`
@@ -178,7 +179,7 @@ func (s *State) Apply(event Event) error {
 		if err := json.Unmarshal(event.Payload, &p); err != nil {
 			return err
 		}
-		if !s.Branched || s.NextStep != event.Step || p.Prompt == "" {
+		if !s.Branched || s.NextStep != event.Step || p.Prompt == "" || s.PendingPolicy != nil {
 			return errors.New("invalid branch patch")
 		}
 		s.Pending = nil
@@ -197,9 +198,7 @@ func (s *State) Apply(event Event) error {
 		}
 		s.Pending = &call
 	case PolicyDecided:
-		if s.Pending == nil || s.NextStep != event.Step {
-			return errors.New("decision without a matching proposal")
-		}
+		return s.applyPolicyDecision(event)
 	case ModelCompleted, ToolCompleted:
 		if s.NextStep != event.Step || (s.Status != "READY" && s.Status != "RUNNING") {
 			return errors.New("action outside runnable boundary")
@@ -230,12 +229,19 @@ func (s *State) Apply(event Event) error {
 			if s.Pending == nil || p.Call != nil || p.UsageMicros != 0 {
 				return errors.New("invalid tool completion")
 			}
+			if s.PendingPolicy != nil && s.PendingPolicy.Outcome == "DENY" && p.Result != "" {
+				return errors.New("denied tool returned a result")
+			}
+			s.PendingPolicy = nil
 			s.Pending = nil
 			s.Result = p.Result
 		}
 		s.NextStep++
 		s.Status = "RUNNING"
 	case RunPaused, RunCompleted, RunFailed:
+		if s.PendingPolicy != nil {
+			return errors.New("tool policy decision has no completion")
+		}
 		var p terminalPayload
 		if err := json.Unmarshal(event.Payload, &p); err != nil {
 			return err
