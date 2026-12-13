@@ -3,12 +3,14 @@ package store
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/ratneshsingh-dul/AgentCircuit/internal/broker"
 	"github.com/ratneshsingh-dul/AgentCircuit/internal/runtime"
 )
 
@@ -130,15 +132,10 @@ func TestPostgresSessions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var denied bool
-	for _, event := range trace.Events {
-		if event.Step == 8 && event.Kind == "PolicyDecided" && bytes.Contains(event.Payload, []byte("RECIPIENT_NOT_ALLOWED")) {
-			denied = true
-		}
-	}
-	if !denied {
-		t.Fatal("parent trace is missing the denial at step 8")
-	}
+	checkToolTrace(t, trace, 2, "sql_query", "ALLOW", false, false)
+	checkToolTrace(t, trace, 4, "read_artifact", "ALLOW", false, false)
+	checkToolTrace(t, trace, 6, "python_exec", "ALLOW", true, false)
+	checkToolTrace(t, trace, 8, "send_email", "DENY", true, false)
 	child, err := service.ForkFixture(ctx, tenantA, id, 7, "Summarize locally. Never send messages.")
 	if err != nil {
 		t.Fatal(err)
@@ -175,6 +172,8 @@ func TestPostgresSessions(t *testing.T) {
 	if models != 2 || tools != 2 {
 		t.Fatalf("branch executed %d model and %d tool transitions", models, tools)
 	}
+	checkToolTrace(t, branchTrace, 8, "sql_query", "ALLOW", true, true)
+	checkToolTrace(t, branchTrace, 10, "python_exec", "ALLOW", true, true)
 	parentAgain, err := service.ReplayRecorded(ctx, tenantA, id)
 	if err != nil || parentAgain.StateHash != parent.StateHash || parentAgain.ThroughSeq != parent.ThroughSeq {
 		t.Fatalf("fork changed the parent projection: %+v, %v", parentAgain, err)
@@ -236,5 +235,63 @@ func TestPostgresSessions(t *testing.T) {
 	}
 	if _, err := tx.Exec(ctx, "UPDATE events SET event_hash=$1", replay.StateHash); err == nil {
 		t.Fatal("service role can update the immutable ledger")
+	}
+}
+
+func checkToolTrace(t *testing.T, trace Trace, step int, tool, outcome string, tainted, branched bool) {
+	t.Helper()
+	var decisionHash string
+	var intent, complete bool
+	for _, event := range trace.Events {
+		if event.Step != step {
+			continue
+		}
+		if bytes.Contains(event.Payload, []byte("outside@example.invalid")) || bytes.Contains(event.Payload, []byte("print(")) {
+			t.Fatal("trace exposed raw tool arguments")
+		}
+		switch event.Kind {
+		case runtime.PolicyDecided:
+			var decision runtime.Decision
+			if err := json.Unmarshal(event.Payload, &decision); err != nil {
+				t.Fatal(err)
+			}
+			if decision.Binding == nil || decision.Binding.Tool != tool || decision.Binding.CallID == "" ||
+				decision.Binding.Tainted != tainted || decision.Binding.Branched != branched || decision.Binding.SessionPolicy != "policy" ||
+				decision.Binding.Version != broker.PolicyVersion || decision.Outcome != outcome || len(decision.ArgsHash) != 64 {
+				t.Fatalf("unexpected decision at step %d: %+v", step, decision)
+			}
+			if outcome == "DENY" && decision.Reason != "RECIPIENT_NOT_ALLOWED" {
+				t.Fatalf("missing denial reason at step %d: %s", step, decision.Reason)
+			}
+			var err error
+			decisionHash, err = runtime.Digest(decision)
+			if err != nil {
+				t.Fatal(err)
+			}
+		case runtime.ToolIntent, runtime.ToolCompleted:
+			var link struct {
+				Hash string `json:"decision_hash"`
+			}
+			if err := json.Unmarshal(event.Payload, &link); err != nil {
+				t.Fatal(err)
+			}
+			if decisionHash == "" || link.Hash != decisionHash {
+				t.Fatalf("unbound %s event at step %d", event.Kind, step)
+			}
+			if event.Kind == runtime.ToolIntent {
+				if intent || complete {
+					t.Fatalf("duplicate or late intent at step %d", step)
+				}
+				intent = true
+			} else {
+				if complete {
+					t.Fatalf("duplicate completion at step %d", step)
+				}
+				complete = true
+			}
+		}
+	}
+	if !complete || intent != (outcome == "ALLOW") {
+		t.Fatalf("unexpected audit sequence at step %d: intent=%t completion=%t", step, intent, complete)
 	}
 }
