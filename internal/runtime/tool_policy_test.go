@@ -44,12 +44,44 @@ func TestToolDecisionBindsReplayContext(t *testing.T) {
 	if err := candidate.Apply(toolEvent(t, 8, PolicyDecided, decision)); err != nil {
 		t.Fatal(err)
 	}
-	if err := candidate.Apply(toolEvent(t, 8, ToolCompleted, FixtureAction{Result: "unexpected output"})); err == nil {
+	hash, err := Digest(decision)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := candidate.Apply(toolEvent(t, 8, ToolIntent, toolIntent{DecisionHash: hash})); err == nil {
+		t.Fatal("denied tool recorded a dispatch intent")
+	}
+	if err := candidate.Apply(toolEvent(t, 8, ToolCompleted, FixtureAction{Result: "unexpected output", DecisionHash: hash})); err == nil {
 		t.Fatal("denied tool returned output")
 	}
 	applyTransitions(t, &s, events)
 	if s.Status != "FAILED" || !s.Tainted || s.PendingPolicy != nil {
 		t.Fatalf("unexpected replay result %+v", s)
+	}
+}
+
+func TestAllowedToolRequiresMatchingIntentAndTaint(t *testing.T) {
+	s := State{Mode: "MANAGED", Workflow: InvoiceWorkflow, Status: "RUNNING", NextStep: 4,
+		Pending: &Proposal{ID: "c2", Tool: "read_artifact", Argument: invoiceArtifact}}
+	transitions, err := invoiceToolTransitions(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	applyTransitions(t, &s, transitions[:1])
+	completion := toolEvent(t, 4, ToolCompleted, transitions[len(transitions)-1].Payload)
+	if err := s.Apply(completion); err == nil {
+		t.Fatal("accepted completion with missing intent")
+	}
+	if err := s.Apply(toolEvent(t, 4, ToolIntent, toolIntent{DecisionHash: "wrong"})); err == nil {
+		t.Fatal("accepted intent bound to a different decision")
+	}
+	applyTransitions(t, &s, transitions[1:2])
+	if err := s.Apply(completion); err == nil {
+		t.Fatal("accepted untrusted output without taint")
+	}
+	applyTransitions(t, &s, transitions[2:])
+	if !s.Tainted || s.PendingToolIntent || s.NextStep != 5 {
+		t.Fatalf("unexpected state after replay %+v", s)
 	}
 }
 

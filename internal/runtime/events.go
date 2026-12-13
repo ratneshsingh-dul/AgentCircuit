@@ -115,6 +115,7 @@ type State struct {
 	SpentMicros         int64            `json:"spent_micros,omitempty"`
 	Pending             *Proposal        `json:"pending,omitempty"`
 	PendingPolicy       *Decision        `json:"pending_policy,omitempty"`
+	PendingToolIntent   bool             `json:"pending_tool_intent,omitempty"`
 	Result              string           `json:"result,omitempty"`
 	Branched            bool             `json:"branched,omitempty"`
 	GuardPending        *GuardRequest    `json:"guard_pending,omitempty"`
@@ -184,6 +185,10 @@ func (s *State) Apply(event Event) error {
 		}
 		s.Pending = nil
 	case TaintSet:
+		if s.PendingPolicy != nil && (!s.PendingToolIntent || s.NextStep != event.Step ||
+			s.PendingPolicy.Binding.Tool != "read_artifact") {
+			return errors.New("taint event requires authorized artifact access")
+		}
 		s.Tainted = true
 	case ToolProposed:
 		if s.Workflow != LocalInvoiceWorkflow || s.NextStep != 1 || event.Step != 1 || s.Pending != nil || s.Status != "READY" {
@@ -199,6 +204,8 @@ func (s *State) Apply(event Event) error {
 		s.Pending = &call
 	case PolicyDecided:
 		return s.applyPolicyDecision(event)
+	case ToolIntent:
+		return s.applyToolIntent(event)
 	case ModelCompleted, ToolCompleted:
 		if s.NextStep != event.Step || (s.Status != "READY" && s.Status != "RUNNING") {
 			return errors.New("action outside runnable boundary")
@@ -220,7 +227,7 @@ func (s *State) Apply(event Event) error {
 			return err
 		}
 		if event.Kind == ModelCompleted {
-			if s.Pending != nil || p.Call == nil || p.UsageMicros < 0 || p.UsageMicros > s.BudgetMicros-s.SpentMicros {
+			if s.Pending != nil || p.Call == nil || p.DecisionHash != "" || p.UsageMicros < 0 || p.UsageMicros > s.BudgetMicros-s.SpentMicros {
 				return errors.New("invalid model completion")
 			}
 			s.Pending = p.Call
@@ -229,10 +236,11 @@ func (s *State) Apply(event Event) error {
 			if s.Pending == nil || p.Call != nil || p.UsageMicros != 0 {
 				return errors.New("invalid tool completion")
 			}
-			if s.PendingPolicy != nil && s.PendingPolicy.Outcome == "DENY" && p.Result != "" {
-				return errors.New("denied tool returned a result")
+			if err := s.verifyToolCompletion(p); err != nil {
+				return err
 			}
 			s.PendingPolicy = nil
+			s.PendingToolIntent = false
 			s.Pending = nil
 			s.Result = p.Result
 		}

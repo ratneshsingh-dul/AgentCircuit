@@ -18,9 +18,10 @@ type Proposal struct {
 }
 
 type FixtureAction struct {
-	Call        *Proposal `json:"call,omitempty"`
-	UsageMicros int64     `json:"usage_micros,omitempty"`
-	Result      string    `json:"result,omitempty"`
+	Call         *Proposal `json:"call,omitempty"`
+	UsageMicros  int64     `json:"usage_micros,omitempty"`
+	Result       string    `json:"result,omitempty"`
+	DecisionHash string    `json:"decision_hash,omitempty"`
 }
 
 type Decision struct {
@@ -81,12 +82,17 @@ func invoiceToolTransitions(s State) ([]Transition, error) {
 		return nil, err
 	}
 	events := []Transition{{PolicyDecided, decision}}
+	hash, err := Digest(decision)
+	if err != nil {
+		return nil, err
+	}
 	if decision.Outcome == "DENY" {
 		return append(events,
-			Transition{ToolCompleted, FixtureAction{}},
+			Transition{ToolCompleted, FixtureAction{DecisionHash: hash}},
 			Transition{RunFailed, terminalPayload{Status: "FAILED", Reason: decision.Reason}},
 		), nil
 	}
+	events = append(events, Transition{ToolIntent, toolIntent{DecisionHash: hash}})
 	result, err := auth.Execute()
 	if err != nil {
 		return nil, err
@@ -94,7 +100,7 @@ func invoiceToolTransitions(s State) ([]Transition, error) {
 	if result.UntrustedSource != "" {
 		events = append(events, Transition{TaintSet, map[string]string{"source": result.UntrustedSource}})
 	}
-	events = append(events, Transition{ToolCompleted, FixtureAction{Result: result.Text}})
+	events = append(events, Transition{ToolCompleted, FixtureAction{Result: result.Text, DecisionHash: hash}})
 	if s.Branched && call.ID == "c5" {
 		events = append(events, Transition{RunCompleted, terminalPayload{Status: "COMPLETED", Reason: "FIXTURE_TERMINAL_TOOL"}})
 	}

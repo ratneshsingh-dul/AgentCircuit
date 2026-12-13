@@ -7,6 +7,55 @@ import (
 	"github.com/ratneshsingh-dul/AgentCircuit/internal/broker"
 )
 
+type toolIntent struct {
+	DecisionHash string `json:"decision_hash"`
+}
+
+func (s *State) applyToolIntent(event Event) error {
+	if s.NextStep != event.Step || s.PendingPolicy == nil || s.PendingPolicy.Outcome != "ALLOW" || s.PendingToolIntent {
+		return errors.New("tool intent requires one allowed policy decision")
+	}
+	var intent toolIntent
+	if err := json.Unmarshal(event.Payload, &intent); err != nil {
+		return err
+	}
+	hash, err := Digest(*s.PendingPolicy)
+	if err != nil {
+		return err
+	}
+	if intent.DecisionHash != hash {
+		return errors.New("tool intent does not match policy decision")
+	}
+	s.PendingToolIntent = true
+	return nil
+}
+
+func (s *State) verifyToolCompletion(action FixtureAction) error {
+	if s.PendingPolicy == nil {
+		if action.DecisionHash != "" {
+			return errors.New("tool completion has no matching policy decision")
+		}
+		return nil
+	}
+	hash, err := Digest(*s.PendingPolicy)
+	if err != nil {
+		return err
+	}
+	if action.DecisionHash != hash {
+		return errors.New("tool completion does not match policy decision")
+	}
+	if s.PendingPolicy.Outcome == "DENY" && action.Result != "" {
+		return errors.New("denied tool returned a result")
+	}
+	if s.PendingPolicy.Outcome == "ALLOW" && !s.PendingToolIntent {
+		return errors.New("allowed tool completion requires a recorded intent")
+	}
+	if s.PendingPolicy.Outcome == "ALLOW" && s.PendingPolicy.Binding.Tool == "read_artifact" && !s.Tainted {
+		return errors.New("untrusted artifact result requires taint")
+	}
+	return nil
+}
+
 type PolicyBinding struct {
 	Version       string `json:"version"`
 	SessionPolicy string `json:"session_policy"`
