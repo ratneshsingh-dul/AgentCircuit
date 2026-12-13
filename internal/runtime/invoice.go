@@ -123,6 +123,16 @@ func FixtureTracePayload(event Event) (json.RawMessage, error) {
 		payload = &GuardRequest{}
 	case PolicyDecided:
 		payload = &Decision{}
+	case ToolIntent:
+		payload = &toolIntent{}
+	case ToolCompleted:
+		var action FixtureAction
+		if err := json.Unmarshal(event.Payload, &action); err != nil {
+			return nil, err
+		}
+		return json.Marshal(struct {
+			DecisionHash string `json:"decision_hash,omitempty"`
+		}{action.DecisionHash})
 	case RunCompleted, RunFailed, RunPaused:
 		payload = &terminalPayload{}
 	case TaintSet:

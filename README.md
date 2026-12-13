@@ -51,6 +51,8 @@ curl --fail-with-body -sS -X POST -H "$auth" "http://127.0.0.1:8080/v1/sessions/
 curl --fail-with-body -sS -H "$auth" "http://127.0.0.1:8080/v1/sessions/$session_id/trace"
 ```
 
+New tool decisions record the call ID, tool, proposal digest, policy version, and taint state. The trace links an allowed operation's `ToolIntent` and `ToolCompleted` events to the same decision digest. A denied operation records its reason and completion without a dispatch intent. The fixture broker returns only registered synthetic results. Decision, intent, and completion commit together because fixture adapters have no external side effects.
+
 Start a branch from the step 6 checkpoint at step 7 using the fixture correction. The branch keeps the untrusted-input marker and records two new scripted model steps and two new scripted tool steps.
 
 ```sh
