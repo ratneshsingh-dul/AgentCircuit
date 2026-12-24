@@ -31,8 +31,16 @@ type CreateSession struct {
 
 type Trace struct {
 	Session    Session         `json:"session"`
+	Budget     BudgetSummary   `json:"budget"`
 	Events     []runtime.Event `json:"events"`
 	NextCursor int64           `json:"next_cursor"`
+}
+
+type BudgetSummary struct {
+	LimitMicros     int64 `json:"limit_micros"`
+	SpentMicros     int64 `json:"spent_micros"`
+	ReservedMicros  int64 `json:"reserved_micros"`
+	AvailableMicros int64 `json:"available_micros"`
 }
 
 func (s *Store) Create(ctx context.Context, tenant, key, policyHash string, req CreateSession) (Session, error) {
@@ -116,10 +124,12 @@ func (s *Store) Trace(ctx context.Context, tenant, id string, cursor int64, limi
 	}
 	defer tx.Rollback(context.Background())
 	result := Trace{Events: []runtime.Event{}, NextCursor: cursor}
-	err = tx.QueryRow(ctx, `SELECT id::text,mode,status,next_step,parent_id::text,fork_step
+	err = tx.QueryRow(ctx, `SELECT id::text,mode,status,next_step,parent_id::text,fork_step,
+		budget_micros,spent_micros,reserved_micros,budget_micros-spent_micros-reserved_micros
 		FROM sessions WHERE tenant_id=$1 AND id=$2 FOR SHARE`, tenant, id).Scan(
 		&result.Session.ID, &result.Session.Mode, &result.Session.Status, &result.Session.NextStep,
 		&result.Session.ParentID, &result.Session.ForkStep,
+		&result.Budget.LimitMicros, &result.Budget.SpentMicros, &result.Budget.ReservedMicros, &result.Budget.AvailableMicros,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Trace{}, ErrNotFound

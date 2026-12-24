@@ -32,9 +32,10 @@ func (s *Store) ReplayRecorded(ctx context.Context, tenant, id string) (Recorded
 	var nextSeq int64
 	var lastHash string
 	var stateHash *string
-	err = tx.QueryRow(ctx, `SELECT next_seq,last_event_hash,state_hash
+	var limit, spent, reserved int64
+	err = tx.QueryRow(ctx, `SELECT next_seq,last_event_hash,state_hash,budget_micros,spent_micros,reserved_micros
 		FROM sessions WHERE tenant_id=$1 AND id=$2 FOR SHARE`, tenant, id).
-		Scan(&nextSeq, &lastHash, &stateHash)
+		Scan(&nextSeq, &lastHash, &stateHash, &limit, &spent, &reserved)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return RecordedReplay{}, ErrNotFound
 	}
@@ -56,7 +57,11 @@ func (s *Store) ReplayRecorded(ctx context.Context, tenant, id string) (Recorded
 	if err != nil {
 		return RecordedReplay{}, err
 	}
-	if digest != *stateHash {
+	var replayReserved int64
+	if state.ModelBudget != nil {
+		replayReserved = state.ModelBudget.Micros
+	}
+	if digest != *stateHash || limit != state.BudgetMicros || spent != state.SpentMicros || reserved != replayReserved {
 		return RecordedReplay{}, ErrReplayUnavailable
 	}
 	return RecordedReplay{SessionID: id, Mode: "recorded", State: state, StateHash: digest, ThroughSeq: nextSeq - 1}, tx.Commit(ctx)

@@ -123,6 +123,8 @@ func FixtureTracePayload(event Event) (json.RawMessage, error) {
 		payload = &GuardRequest{}
 	case PolicyDecided:
 		payload = &Decision{}
+	case BudgetReserved, BudgetSettled, BudgetReleased:
+		payload = &ModelBudget{}
 	case ToolIntent:
 		payload = &toolIntent{}
 	case ToolCompleted:
