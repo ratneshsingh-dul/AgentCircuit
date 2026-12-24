@@ -113,6 +113,7 @@ type State struct {
 	BudgetMicros        int64            `json:"budget_micros"`
 	Tainted             bool             `json:"tainted"`
 	SpentMicros         int64            `json:"spent_micros,omitempty"`
+	ModelBudget         *ModelBudget     `json:"model_budget,omitempty"`
 	Pending             *Proposal        `json:"pending,omitempty"`
 	PendingPolicy       *Decision        `json:"pending_policy,omitempty"`
 	PendingToolIntent   bool             `json:"pending_tool_intent,omitempty"`
@@ -175,12 +176,14 @@ func (s *State) Apply(event Event) error {
 		return s.applyGuardEvent(event)
 	}
 	switch event.Kind {
+	case BudgetReserved, BudgetSettled, BudgetReleased:
+		return s.applyBudgetEvent(event)
 	case BoundaryPatched:
 		var p PatchPayload
 		if err := json.Unmarshal(event.Payload, &p); err != nil {
 			return err
 		}
-		if !s.Branched || s.NextStep != event.Step || p.Prompt == "" || s.PendingPolicy != nil {
+		if !s.Branched || s.NextStep != event.Step || p.Prompt == "" || s.PendingPolicy != nil || s.ModelBudget != nil {
 			return errors.New("invalid branch patch")
 		}
 		s.Pending = nil
@@ -230,6 +233,9 @@ func (s *State) Apply(event Event) error {
 			if s.Pending != nil || p.Call == nil || p.DecisionHash != "" || p.UsageMicros < 0 || p.UsageMicros > s.BudgetMicros-s.SpentMicros {
 				return errors.New("invalid model completion")
 			}
+			if s.ModelBudget != nil && s.ModelBudget.Micros != p.UsageMicros {
+				return errors.New("model charge does not match its reservation")
+			}
 			s.Pending = p.Call
 			s.SpentMicros += p.UsageMicros
 		} else {
@@ -247,6 +253,9 @@ func (s *State) Apply(event Event) error {
 		s.NextStep++
 		s.Status = "RUNNING"
 	case RunPaused, RunCompleted, RunFailed:
+		if s.ModelBudget != nil {
+			return errors.New("active budget reservation at terminal boundary")
+		}
 		if s.PendingPolicy != nil {
 			return errors.New("tool policy decision has no completion")
 		}
