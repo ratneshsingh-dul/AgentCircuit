@@ -12,7 +12,7 @@ type toolIntent struct {
 }
 
 func (s *State) applyToolIntent(event Event) error {
-	if s.NextStep != event.Step || s.PendingPolicy == nil || s.PendingPolicy.Outcome != "ALLOW" || s.PendingToolIntent {
+	if s.NextStep != event.Step || !s.canRecordToolIntent() || s.PendingToolIntent {
 		return errors.New("tool intent requires one allowed policy decision")
 	}
 	var intent toolIntent
@@ -30,9 +30,14 @@ func (s *State) applyToolIntent(event Event) error {
 	return nil
 }
 
+func (s *State) canRecordToolIntent() bool {
+	return s.PendingPolicy != nil && (s.PendingPolicy.Outcome == "ALLOW" ||
+		(s.PendingPolicy.Outcome == "REQUIRE_APPROVAL" && s.PendingApproval != nil && s.ApprovalGranted && s.Status == "RUNNING"))
+}
+
 func (s *State) verifyToolCompletion(action FixtureAction) error {
 	if s.PendingPolicy == nil {
-		if action.DecisionHash != "" {
+		if action.DecisionHash != "" || s.Workflow == ApprovalWorkflow {
 			return errors.New("tool completion has no matching policy decision")
 		}
 		return nil
@@ -49,6 +54,10 @@ func (s *State) verifyToolCompletion(action FixtureAction) error {
 	}
 	if s.PendingPolicy.Outcome == "ALLOW" && !s.PendingToolIntent {
 		return errors.New("allowed tool completion requires a recorded intent")
+	}
+	if s.PendingPolicy.Outcome == "REQUIRE_APPROVAL" && (!s.canRecordToolIntent() ||
+		!s.PendingToolIntent || action.Result != broker.MockEmailRecorded) {
+		return errors.New("mock email result requires approval and dispatch intent")
 	}
 	if s.PendingPolicy.Outcome == "ALLOW" && s.PendingPolicy.Binding.Tool == "read_artifact" && !s.Tainted {
 		return errors.New("untrusted artifact result requires taint")
@@ -70,8 +79,12 @@ func invoiceDecision(s State, rule broker.Rule) (Decision, error) {
 	if err != nil {
 		return Decision{}, err
 	}
+	version := broker.PolicyVersion
+	if s.Workflow == ApprovalWorkflow {
+		version = broker.MockEmailPolicyVersion
+	}
 	return Decision{Outcome: rule.Outcome, Reason: rule.Reason, ArgsHash: digest, Binding: &PolicyBinding{
-		Version: broker.PolicyVersion, SessionPolicy: s.PolicyHash, CallID: s.Pending.ID, Tool: s.Pending.Tool,
+		Version: version, SessionPolicy: s.PolicyHash, CallID: s.Pending.ID, Tool: s.Pending.Tool,
 		Tainted: s.Tainted, Branched: s.Branched,
 	}}, nil
 }
@@ -86,10 +99,16 @@ func (s *State) applyPolicyDecision(event Event) error {
 	}
 	if decision.Binding == nil {
 		// Older histories contain a decision without a policy binding.
+		if s.Workflow == ApprovalWorkflow {
+			return errors.New("approval workflow requires a bound decision")
+		}
 		return nil
 	}
-	auth := broker.AuthorizeInvoice(s.Pending.Tool, s.Pending.Argument, s.Branched)
-	expected, err := invoiceDecision(*s, auth.Rule)
+	rule := broker.AuthorizeInvoice(s.Pending.Tool, s.Pending.Argument, s.Branched).Rule
+	if s.Workflow == ApprovalWorkflow {
+		rule = approvalToolRule(*s)
+	}
+	expected, err := invoiceDecision(*s, rule)
 	if err != nil {
 		return err
 	}

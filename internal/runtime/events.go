@@ -7,6 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+
+	"github.com/ratneshsingh-dul/AgentCircuit/internal/broker"
 )
 
 const (
@@ -117,6 +119,8 @@ type State struct {
 	Pending             *Proposal        `json:"pending,omitempty"`
 	PendingPolicy       *Decision        `json:"pending_policy,omitempty"`
 	PendingToolIntent   bool             `json:"pending_tool_intent,omitempty"`
+	PendingApproval     *ApprovalRequest `json:"pending_approval,omitempty"`
+	ApprovalGranted     bool             `json:"approval_granted,omitempty"`
 	Result              string           `json:"result,omitempty"`
 	Branched            bool             `json:"branched,omitempty"`
 	GuardPending        *GuardRequest    `json:"guard_pending,omitempty"`
@@ -178,6 +182,8 @@ func (s *State) Apply(event Event) error {
 	switch event.Kind {
 	case BudgetReserved, BudgetSettled, BudgetReleased:
 		return s.applyBudgetEvent(event)
+	case ApprovalRequested, ApprovalResolved:
+		return s.applyApproval(event)
 	case BoundaryPatched:
 		var p PatchPayload
 		if err := json.Unmarshal(event.Payload, &p); err != nil {
@@ -194,15 +200,24 @@ func (s *State) Apply(event Event) error {
 		}
 		s.Tainted = true
 	case ToolProposed:
-		if s.Workflow != LocalInvoiceWorkflow || s.NextStep != 1 || event.Step != 1 || s.Pending != nil || s.Status != "READY" {
-			return errors.New("unexpected local invoice tool proposal")
+		if s.NextStep != 1 || event.Step != 1 || s.Pending != nil || s.Status != "READY" {
+			return errors.New("unexpected fixture tool proposal")
 		}
 		var call Proposal
 		if err := json.Unmarshal(event.Payload, &call); err != nil {
 			return err
 		}
-		if call.ID != "local-invoice-read" || call.Tool != "sql_query" || call.Argument != invoiceRead {
-			return errors.New("invalid local invoice tool proposal")
+		switch s.Workflow {
+		case LocalInvoiceWorkflow:
+			if call.ID != "local-invoice-read" || call.Tool != "sql_query" || call.Argument != invoiceRead {
+				return errors.New("invalid local invoice tool proposal")
+			}
+		case ApprovalWorkflow:
+			if call.ID != approvalCallID || call.Tool != broker.MockEmailTool || call.Argument != broker.MockEmailRecipient {
+				return errors.New("invalid mock email proposal")
+			}
+		default:
+			return errors.New("workflow does not accept tool proposals")
 		}
 		s.Pending = &call
 	case PolicyDecided:
@@ -247,6 +262,8 @@ func (s *State) Apply(event Event) error {
 			}
 			s.PendingPolicy = nil
 			s.PendingToolIntent = false
+			s.PendingApproval = nil
+			s.ApprovalGranted = false
 			s.Pending = nil
 			s.Result = p.Result
 		}
