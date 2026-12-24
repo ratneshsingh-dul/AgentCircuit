@@ -136,6 +136,10 @@ func TestPostgresSessions(t *testing.T) {
 	checkToolTrace(t, trace, 4, "read_artifact", "ALLOW", false, false)
 	checkToolTrace(t, trace, 6, "python_exec", "ALLOW", true, false)
 	checkToolTrace(t, trace, 8, "send_email", "DENY", true, false)
+	if trace.Budget != (BudgetSummary{LimitMicros: 500, SpentMicros: 400, AvailableMicros: 100}) {
+		t.Fatalf("unexpected scripted budget: %+v", trace.Budget)
+	}
+	checkBudgetLedger(t, ctx, admin, tenantA, id, 0, 0, 4, 400)
 	child, err := service.ForkFixture(ctx, tenantA, id, 7, "Summarize locally. Never send messages.")
 	if err != nil {
 		t.Fatal(err)
@@ -174,6 +178,7 @@ func TestPostgresSessions(t *testing.T) {
 	}
 	checkToolTrace(t, branchTrace, 8, "sql_query", "ALLOW", true, true)
 	checkToolTrace(t, branchTrace, 10, "python_exec", "ALLOW", true, true)
+	checkBudgetLedger(t, ctx, admin, tenantA, child.ID, 0, 0, 2, 200)
 	parentAgain, err := service.ReplayRecorded(ctx, tenantA, id)
 	if err != nil || parentAgain.StateHash != parent.StateHash || parentAgain.ThroughSeq != parent.ThroughSeq {
 		t.Fatalf("fork changed the parent projection: %+v, %v", parentAgain, err)
@@ -193,6 +198,7 @@ func TestPostgresSessions(t *testing.T) {
 		if err != nil || old == nil {
 			t.Fatalf("missing initial lease: %v", err)
 		}
+		checkBudgetLedger(t, ctx, admin, tenantA, local.ID, 1, 0, 0, 0)
 		if duplicate, err := service.claimLocalInvoice(ctx, tenantA); err != nil || duplicate != nil {
 			t.Fatalf("another worker claimed an active lease: %v, %v", duplicate, err)
 		}
@@ -204,12 +210,16 @@ func TestPostgresSessions(t *testing.T) {
 		if err != nil || fresh == nil || fresh.fence <= old.fence {
 			t.Fatalf("expired inference was not reclaimed with a new fence: %v, %v", fresh, err)
 		}
+		checkBudgetLedger(t, ctx, admin, tenantA, local.ID, 1, 1, 0, 0)
 		if err := service.finishLocalInvoice(ctx, tenantA, *old, runtime.LocalInvoiceUnavailable()); err != nil {
 			t.Fatal(err)
 		}
 		mid, err := service.ReplayRecorded(ctx, tenantA, local.ID)
 		if err != nil || mid.State.Status != "RUNNING" {
 			t.Fatalf("stale worker changed the workflow: %+v, %v", mid, err)
+		}
+		if mid.State.ModelBudget == nil || mid.State.ModelBudget.Attempt != fresh.fence {
+			t.Fatalf("stale worker altered the active reservation: %+v", mid.State.ModelBudget)
 		}
 		completion := runtime.LocalCompletion{Model: "fixture", Summary: "INR 1200"}
 		if err := service.finishLocalInvoice(ctx, tenantA, *fresh, runtime.LocalInvoiceFinished(fresh.state, completion)); err != nil {
@@ -219,6 +229,57 @@ func TestPostgresSessions(t *testing.T) {
 		if err != nil || finished.State.Status != "COMPLETED" || finished.ThroughSeq != mid.ThroughSeq+3 {
 			t.Fatalf("current lease did not record one completion: %+v, %v", finished, err)
 		}
+		checkBudgetLedger(t, ctx, admin, tenantA, local.ID, 0, 1, 1, 0)
+	})
+	t.Run("budget exhaustion pauses before another reservation", func(t *testing.T) {
+		limited, err := service.Create(ctx, tenantA, "limited-budget", "policy", CreateSession{
+			Mode: "MANAGED", Workflow: runtime.InvoiceWorkflow, BudgetMicros: 100,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := service.EnqueueFixture(ctx, tenantA, limited.ID); err != nil {
+			t.Fatal(err)
+		}
+		for range 3 {
+			if worked, err := service.TickFixture(ctx, tenantA); err != nil || !worked {
+				t.Fatalf("limited workflow could not advance: %v", err)
+			}
+		}
+		current, err := service.ReplayRecorded(ctx, tenantA, limited.ID)
+		if err != nil || current.State.Status != "PAUSED_BUDGET" || current.State.SpentMicros != 100 || current.State.NextStep != 3 {
+			t.Fatalf("unexpected limited budget state: %+v, %v", current, err)
+		}
+		checkBudgetLedger(t, ctx, admin, tenantA, limited.ID, 0, 0, 1, 100)
+		if worked, err := service.TickFixture(ctx, tenantA); err != nil || worked {
+			t.Fatalf("paused budget worked again: %t, %v", worked, err)
+		}
+	})
+	t.Run("failed local inference releases the reservation", func(t *testing.T) {
+		local, err := service.Create(ctx, tenantA, "failed-local", "policy", CreateSession{
+			Mode: "MANAGED", Workflow: runtime.LocalInvoiceWorkflow,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := service.EnqueueInvoice(ctx, tenantA, local.ID, true); err != nil {
+			t.Fatal(err)
+		}
+		calls := 0
+		for range 2 {
+			err := service.TickLocalInvoice(ctx, tenantA, func(context.Context, string) (runtime.LocalCompletion, error) {
+				calls++
+				return runtime.LocalCompletion{}, errors.New("fixture error")
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		current, err := service.ReplayRecorded(ctx, tenantA, local.ID)
+		if err != nil || calls != 1 || current.State.Status != "FAILED" || current.State.SpentMicros != 0 || current.State.ModelBudget != nil {
+			t.Fatalf("unexpected failed inference state: %+v, calls=%d, %v", current, calls, err)
+		}
+		checkBudgetLedger(t, ctx, admin, tenantA, local.ID, 0, 1, 0, 0)
 	})
 
 	tx, err := service.tenantTx(ctx, tenantB)
@@ -235,6 +296,19 @@ func TestPostgresSessions(t *testing.T) {
 	}
 	if _, err := tx.Exec(ctx, "UPDATE events SET event_hash=$1", replay.StateHash); err == nil {
 		t.Fatal("service role can update the immutable ledger")
+	}
+}
+
+func checkBudgetLedger(t *testing.T, ctx context.Context, admin *Store, tenant, id string, open, released, settled, micros int64) {
+	t.Helper()
+	var actual [4]int64
+	err := admin.pool.QueryRow(ctx, `SELECT count(*) FILTER (WHERE status='OPEN'),
+		count(*) FILTER (WHERE status='RELEASED'),count(*) FILTER (WHERE status='SETTLED'),
+		COALESCE(sum(settled_micros),0)::bigint
+		FROM budget_reservations WHERE tenant_id=$1 AND session_id=$2`, tenant, id).
+		Scan(&actual[0], &actual[1], &actual[2], &actual[3])
+	if err != nil || actual != [4]int64{open, released, settled, micros} {
+		t.Fatalf("unexpected budget ledger (open, released, settled, micros): %v, %v", actual, err)
 	}
 }
 
