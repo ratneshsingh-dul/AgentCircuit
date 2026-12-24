@@ -127,6 +127,41 @@ Repeat the last command to retrieve the completed response. Use a new key for a 
 
 The event log contains digests and model metadata. The response cache uses AES-256-GCM and binds each encrypted response to its tenant, session, idempotency key and request digest. The trace and recorded replay expose audit metadata. The chat endpoint returns the cached text to an authenticated retry.
 
+## Approve a mock email
+
+The `invoice-approval-v1` workflow pauses before it writes a mock email receipt. Each approval has a 15-minute window and binds to the tenant, session, arguments, and policy.
+
+Before starting the gateway, generate a reviewer token and add its digest to `APPROVER_TOKEN_DIGESTS`. Keep this token separate from the session token. For a single local tenant, use the same tenant UUID as the gateway setup above.
+
+```sh
+reviewer_token="$(openssl rand -hex 32)"
+reviewer_digest="$(printf '%s' "$reviewer_token" | openssl dgst -sha256 -r | cut -d ' ' -f 1)"
+export APPROVER_TOKEN_DIGESTS="$(jq -cn --arg digest "$reviewer_digest" --arg tenant "$SEED_TENANT_ID" '{($digest): $tenant}')"
+```
+
+Start the gateway with those variables set. With the session token in `$auth`, create and enqueue the workflow.
+
+```sh
+base=http://127.0.0.1:8080
+mock_id="$(curl --fail-with-body -sS "$base/v1/sessions" -H "$auth" \
+  -H 'Idempotency-Key: mock-email-1' -H 'Content-Type: application/json' \
+  -d '{"mode":"MANAGED","workflow":"invoice-approval-v1","budget_micros":0}' | jq -er '.session_id')"
+curl --fail-with-body -sS -X POST -H "$auth" "$base/v1/sessions/$mock_id/run"
+```
+
+Once the trace reports `PAUSED_APPROVAL`, retrieve the pending approval and resolve it with the reviewer token.
+
+```sh
+pending="$(curl --fail-with-body -sS -H "$auth" "$base/v1/sessions/$mock_id/trace" \
+  | jq -ec '.events[] | select(.kind == "ApprovalRequested") | .payload')"
+approval_id="$(printf '%s' "$pending" | jq -er '.approval_id')"
+resolution="$(printf '%s' "$pending" | jq -c '{outcome:"APPROVE",args_hash,policy_hash}')"
+curl --fail-with-body -sS "$base/v1/sessions/$mock_id/approvals/$approval_id/resolve" \
+  -H "Authorization: Bearer $reviewer_token" -H 'Content-Type: application/json' -d "$resolution"
+```
+
+Approval commits a single PostgreSQL receipt and returns `CONSUMED`. Retrying the same decision returns the saved resolution. Use `REJECT` to end the run without a receipt. A resolution submitted after expiry returns `EXPIRED`. This workflow uses a fixed synthetic recipient and writes only to the local ledger.
+
 ## Verify
 
 Run `go vet ./...` and `go test ./...`. To exercise PostgreSQL locally, set `TEST_ADMIN_DATABASE_URL` and `TEST_DATABASE_URL` to the equivalent DSNs for a disposable database and run `go test -count=1 ./...`. Linux CI uses PostgreSQL 16, the race detector, and a fake loopback model server. Set both `LOCAL_PROVIDER_URL` and `LOCAL_PROVIDER_MODEL` to also verify inference against your installed model.
