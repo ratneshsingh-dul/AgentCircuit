@@ -47,7 +47,7 @@ func (s *Store) claimLocalInvoice(ctx context.Context, tenant string) (*localInv
 	if err != nil {
 		return nil, err
 	}
-	state, err := checkedState(ctx, tx, tenant, p, p.session.NextStep-1)
+	state, _, err := verifiedHistory(ctx, tx, tenant, p)
 	if err != nil {
 		return nil, err
 	}
@@ -65,7 +65,7 @@ func (s *Store) claimLocalInvoice(ctx context.Context, tenant string) (*localInv
 	if err != nil {
 		return nil, err
 	}
-	claim := &localInvoiceClaim{position: p, state: state, input: input}
+	claim := &localInvoiceClaim{position: p, input: input}
 	err = tx.QueryRow(ctx, `UPDATE jobs SET status='RUNNING', fence=fence+1,
 		lease_until=clock_timestamp() + interval '120 seconds'
 		WHERE tenant_id=$1 AND session_id=$2 AND step_index=$3
@@ -77,6 +77,26 @@ func (s *Store) claimLocalInvoice(ctx context.Context, tenant string) (*localInv
 	if err != nil {
 		return nil, err
 	}
+	var budgetEvents []runtime.Transition
+	if state.ModelBudget != nil {
+		expired := *state.ModelBudget
+		if expired.Attempt != claim.fence-1 {
+			return nil, errModelBudgetState
+		}
+		if err := closeModelBudget(ctx, tx, tenant, p.session.ID, expired, runtime.BudgetReleased); err != nil {
+			return nil, err
+		}
+		budgetEvents = append(budgetEvents, runtime.Transition{Kind: runtime.BudgetReleased, Payload: expired})
+	}
+	budget := runtime.ModelBudget{Step: p.session.NextStep, Attempt: claim.fence}
+	if err := reserveModelBudget(ctx, tx, tenant, p.session.ID, budget); err != nil {
+		return nil, err
+	}
+	budgetEvents = append(budgetEvents, runtime.Transition{Kind: runtime.BudgetReserved, Payload: budget})
+	if err := appendFixture(ctx, tx, tenant, p, &state, p.session.NextStep, budgetEvents); err != nil {
+		return nil, err
+	}
+	claim.state = state
 	return claim, tx.Commit(ctx)
 }
 
@@ -90,22 +110,40 @@ func (s *Store) finishLocalInvoice(ctx context.Context, tenant string, claim loc
 	if err != nil {
 		return err
 	}
-	if p.seq != claim.position.seq || p.hash != claim.position.hash || p.session.NextStep != claim.position.session.NextStep {
+	state := claim.state
+	hash, err := runtime.Digest(state)
+	if err != nil {
+		return err
+	}
+	if p.stateHash != hash || p.session.NextStep != claim.position.session.NextStep {
 		return nil
 	}
-	state := claim.state
-	if err := appendFixture(ctx, tx, tenant, p, &state, p.session.NextStep, transitions); err != nil {
-		return err
+	jobStatus, budgetEvent := "FAILED", runtime.BudgetReleased
+	if transitions[0].Kind == runtime.ModelCompleted {
+		jobStatus, budgetEvent = "COMPLETED", runtime.BudgetSettled
 	}
 	tag, err := tx.Exec(ctx, `UPDATE jobs SET status=$5, lease_until=NULL
 		WHERE tenant_id=$1 AND session_id=$2 AND step_index=$3
 		  AND fence=$4 AND status='RUNNING' AND lease_until>clock_timestamp()`,
-		tenant, p.session.ID, p.session.NextStep, claim.fence, state.Status)
+		tenant, p.session.ID, p.session.NextStep, claim.fence, jobStatus)
 	if err != nil {
 		return err
 	}
 	if tag.RowsAffected() == 0 {
-		return nil // The transaction rolls back any result from a stale worker.
+		return nil
+	}
+	budget := *state.ModelBudget
+	if err := closeModelBudget(ctx, tx, tenant, p.session.ID, budget, budgetEvent); err != nil {
+		return err
+	}
+	event := runtime.Transition{Kind: budgetEvent, Payload: budget}
+	if budgetEvent == runtime.BudgetSettled {
+		transitions = append([]runtime.Transition{transitions[0], event}, transitions[1:]...)
+	} else {
+		transitions = append([]runtime.Transition{event}, transitions...)
+	}
+	if err := appendFixture(ctx, tx, tenant, p, &state, p.session.NextStep, transitions); err != nil {
+		return err
 	}
 	return tx.Commit(ctx)
 }

@@ -216,7 +216,7 @@ func TestPostgresSessions(t *testing.T) {
 			t.Fatal(err)
 		}
 		finished, err := service.ReplayRecorded(ctx, tenantA, local.ID)
-		if err != nil || finished.State.Status != "COMPLETED" || finished.ThroughSeq != mid.ThroughSeq+2 {
+		if err != nil || finished.State.Status != "COMPLETED" || finished.ThroughSeq != mid.ThroughSeq+3 {
 			t.Fatalf("current lease did not record one completion: %+v, %v", finished, err)
 		}
 	})
