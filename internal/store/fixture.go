@@ -115,21 +115,36 @@ func nextInvoice(ctx context.Context, tx pgx.Tx, tenant, workflow string) (posit
 }
 
 func finishReadyInvoice(ctx context.Context, tx pgx.Tx, tenant string, p position, state runtime.State, transitions []runtime.Transition) error {
-	if err := appendFixture(ctx, tx, tenant, p, &state, p.session.NextStep, transitions); err != nil {
-		return err
-	}
 	status := "COMPLETED"
-	if state.Status == "PAUSED_BUDGET" {
+	if transitions[0].Kind == runtime.RunPaused {
 		status = "PAUSED"
 	}
-	tag, err := tx.Exec(ctx, `UPDATE jobs SET status=$4,fence=fence+1
-		WHERE tenant_id=$1 AND session_id=$2 AND step_index=$3 AND status='READY'`,
-		tenant, p.session.ID, p.session.NextStep, status)
+	var attempt int64
+	err := tx.QueryRow(ctx, `UPDATE jobs SET status=$4,fence=fence+1
+		WHERE tenant_id=$1 AND session_id=$2 AND step_index=$3 AND status='READY'
+		RETURNING fence`, tenant, p.session.ID, p.session.NextStep, status).Scan(&attempt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ErrUnsupportedRun
+	}
 	if err != nil {
 		return err
 	}
-	if tag.RowsAffected() != 1 {
-		return ErrUnsupportedRun
+	if p.workflow == runtime.InvoiceWorkflow && transitions[0].Kind == runtime.ModelCompleted {
+		budget := runtime.ModelBudget{Step: p.session.NextStep, Attempt: attempt, Micros: runtime.FixtureModelCharge}
+		if err := reserveModelBudget(ctx, tx, tenant, p.session.ID, budget); err != nil {
+			return err
+		}
+		if err := closeModelBudget(ctx, tx, tenant, p.session.ID, budget, runtime.BudgetSettled); err != nil {
+			return err
+		}
+		transitions = []runtime.Transition{
+			{Kind: runtime.BudgetReserved, Payload: budget},
+			transitions[0],
+			{Kind: runtime.BudgetSettled, Payload: budget},
+		}
+	}
+	if err := appendFixture(ctx, tx, tenant, p, &state, p.session.NextStep, transitions); err != nil {
+		return err
 	}
 	if state.Status == "RUNNING" {
 		return queueFixtureStep(ctx, tx, tenant, p.session.ID, state.NextStep)
@@ -150,22 +165,11 @@ func checkedState(ctx context.Context, tx pgx.Tx, tenant string, p position, thr
 	if err != nil {
 		return runtime.State{}, err
 	}
-	events, err := loadEvents(ctx, tx, tenant, p.session.ID, p.seq, p.hash)
+	state, events, err := verifiedHistory(ctx, tx, tenant, p)
 	if err != nil {
 		return runtime.State{}, err
 	}
 	if seq < 1 || seq > int64(len(events)) {
-		return runtime.State{}, ErrReplayUnavailable
-	}
-	state, err := runtime.Reduce(events)
-	if err != nil {
-		return runtime.State{}, ErrReplayUnavailable
-	}
-	hash, err := runtime.Digest(state)
-	if err != nil {
-		return runtime.State{}, err
-	}
-	if hash != p.stateHash {
 		return runtime.State{}, ErrReplayUnavailable
 	}
 	if seq != int64(len(events)) {
@@ -173,15 +177,34 @@ func checkedState(ctx context.Context, tx pgx.Tx, tenant string, p position, thr
 		if err != nil {
 			return runtime.State{}, ErrReplayUnavailable
 		}
-		hash, err = runtime.Digest(state)
-		if err != nil {
-			return runtime.State{}, err
-		}
+	}
+	hash, err := runtime.Digest(state)
+	if err != nil {
+		return runtime.State{}, err
 	}
 	if hash != checkpointHash || state.NextStep-1 != throughStep {
 		return runtime.State{}, ErrReplayUnavailable
 	}
 	return state, nil
+}
+
+func verifiedHistory(ctx context.Context, tx pgx.Tx, tenant string, p position) (runtime.State, []runtime.Event, error) {
+	events, err := loadEvents(ctx, tx, tenant, p.session.ID, p.seq, p.hash)
+	if err != nil {
+		return runtime.State{}, nil, err
+	}
+	state, err := runtime.Reduce(events)
+	if err != nil {
+		return runtime.State{}, nil, ErrReplayUnavailable
+	}
+	hash, err := runtime.Digest(state)
+	if err != nil {
+		return runtime.State{}, nil, err
+	}
+	if hash != p.stateHash {
+		return runtime.State{}, nil, ErrReplayUnavailable
+	}
+	return state, events, nil
 }
 
 func appendFixture(ctx context.Context, tx pgx.Tx, tenant string, p position, state *runtime.State, step int, transitions []runtime.Transition) error {
@@ -220,9 +243,13 @@ func appendFixture(ctx context.Context, tx pgx.Tx, tenant string, p position, st
 	}
 	// A pause has no completed logical step. Replace that boundary's
 	// projection hash only at the session head, keeping the fork anchor.
+	var reserved int64
+	if state.ModelBudget != nil {
+		reserved = state.ModelBudget.Micros
+	}
 	_, err = tx.Exec(ctx, `UPDATE sessions SET next_seq=$3,last_event_hash=$4,state_hash=$5,
-		status=$6,next_step=$7,tainted=$8,spent_micros=$9 WHERE tenant_id=$1 AND id=$2`,
-		tenant, p.session.ID, seq, prev, hash, state.Status, state.NextStep, state.Tainted, state.SpentMicros)
+		status=$6,next_step=$7,tainted=$8,spent_micros=$9,reserved_micros=$10 WHERE tenant_id=$1 AND id=$2`,
+		tenant, p.session.ID, seq, prev, hash, state.Status, state.NextStep, state.Tainted, state.SpentMicros, reserved)
 	return err
 }
 
