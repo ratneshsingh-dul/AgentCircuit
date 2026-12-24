@@ -99,6 +99,12 @@ curl --fail-with-body -sS -H "$auth" -H 'Content-Type: application/json' \
 
 Recorded replay returns the persisted result without inference. `INR 1200` is the synthetic invoice amount. `spent_micros` stays at `0` for the local model.
 
+### Inspect a managed run's model budget
+
+The `budget` object on the trace reports the limit and the spent, reserved, and available amounts in micros. Budget events identify the model step and worker attempt. The scripted invoice reserves and settles 100 simulated micros per completed model turn. A run with less than 100 micros available pauses before its next scripted model turn.
+
+`invoice-local-v1` records a zero-micros reservation before it calls Ollama. Successful completion settles it. Failed inference releases it, and a worker that reclaims an expired lease releases the old attempt before recording its own. The earlier worker cannot change the newer reservation. Recorded replay checks budget totals against the saved projection. Legacy histories can still replay with the previously recorded spend.
+
 ## Send a local chat request through the gateway
 
 `GUARD_ONLY` lets a client supply its own conversation and receive a text completion from the operator-configured local model. The gateway authenticates the tenant, checks the session and model, serializes turns for that session, and bounds each request. This endpoint currently supports non-streaming text. Streaming and tool calls are pending release gates.

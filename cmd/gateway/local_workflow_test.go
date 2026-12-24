@@ -126,6 +126,7 @@ func verifyLocalWorkflow(t *testing.T) {
 	apiRequest(handler, http.MethodGet, path+"/trace", "", 200, &trace)
 	var modelCall bool
 	var terminalDetail json.RawMessage
+	var budgetEvents []string
 	for _, event := range trace.Events {
 		if event.Kind == runtime.ModelCompleted && event.Step == 2 {
 			modelCall = bytes.Contains(event.Payload, []byte(local.model))
@@ -133,9 +134,21 @@ func verifyLocalWorkflow(t *testing.T) {
 		if event.Kind == runtime.RunFailed {
 			terminalDetail = event.Payload
 		}
+		if event.Kind == runtime.BudgetReserved || event.Kind == runtime.BudgetSettled {
+			var budget runtime.ModelBudget
+			if err := json.Unmarshal(event.Payload, &budget); err != nil || event.Step != 2 ||
+				budget.Micros != 0 || budget.Step != event.Step || budget.Attempt != 1 {
+				t.Fatalf("unexpected budget audit event: %+v, %v", event, err)
+			}
+			budgetEvents = append(budgetEvents, event.Kind)
+		}
 	}
 	if !modelCall {
 		t.Fatalf("trace lacks local model provenance, terminal status %s: %s", trace.Session.Status, terminalDetail)
+	}
+	if len(budgetEvents) != 2 || budgetEvents[0] != runtime.BudgetReserved || budgetEvents[1] != runtime.BudgetSettled ||
+		trace.Budget != (store.BudgetSummary{}) {
+		t.Fatalf("unexpected zero-cost trace: %+v, events=%v", trace.Budget, budgetEvents)
 	}
 	var first, second store.RecordedReplay
 	apiRequest(handler, http.MethodPost, path+"/replay", `{"mode":"recorded"}`, 200, &first)
