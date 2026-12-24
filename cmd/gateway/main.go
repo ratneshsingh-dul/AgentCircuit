@@ -74,6 +74,20 @@ func run(ctx context.Context, logger *slog.Logger, args []string) error {
 	if err != nil {
 		return err
 	}
+	var approvers []api.Principal
+	if raw := os.Getenv("APPROVER_TOKEN_DIGESTS"); raw != "" {
+		approvers, err = readPrincipals(raw)
+		if err != nil {
+			return fmt.Errorf("invalid APPROVER_TOKEN_DIGESTS: %w", err)
+		}
+		for _, approver := range approvers {
+			for _, principal := range principals {
+				if approver.TokenDigest == principal.TokenDigest {
+					return errors.New("approver and session credentials must be distinct")
+				}
+			}
+		}
+	}
 	local, err := loadLocalProvider()
 	if err != nil {
 		return err
@@ -93,7 +107,7 @@ func run(ctx context.Context, logger *slog.Logger, args []string) error {
 	if addr == "" {
 		addr = "127.0.0.1:8080"
 	}
-	server := &http.Server{Addr: addr, Handler: api.New(st, principals, policyHash, chatModel, logger),
+	server := &http.Server{Addr: addr, Handler: api.New(st, principals, policyHash, chatModel, logger, approvers...),
 		BaseContext:       func(net.Listener) context.Context { return ctx },
 		ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second,
 		WriteTimeout: 115 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 16 * 1024}
@@ -103,8 +117,10 @@ func run(ctx context.Context, logger *slog.Logger, args []string) error {
 	go func() {
 		defer workers.Done()
 		runInvoiceWorker(workerCtx, logger, principals, 5*time.Second, func(ctx context.Context, tenant string) error {
-			_, err := st.TickFixture(ctx, tenant)
-			return err
+			if _, err := st.TickFixture(ctx, tenant); err != nil {
+				return err
+			}
+			return st.TickApproval(ctx, tenant)
 		})
 	}()
 	if local != nil {
